@@ -477,17 +477,22 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
             let ev = libc::POLLIN | if c.out.is_empty() { 0 } else { libc::POLLOUT };
             pfds.push(libc::pollfd { fd: c.stream.as_raw_fd(), events: ev, revents: 0 });
         }
-        let r = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, -1) };
+        // Never wait without end. macOS implements poll() on kqueue, which can miss a pty becoming readable; a holder
+        // then slept in poll while its agent's TUI blocked writing a full pty, and the backlog of connects it never
+        // accepted filled until every viewer got "Connection refused" (11/22 fishing-codex-3: 130 queued, TUI in
+        // write()). Every 250 ms the loop also tries what poll may have missed — all of it is non-blocking.
+        let r = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, 250) };
         if r < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
             std::process::exit(1);
         }
+        let woke = r == 0;
 
         if pfds[2].revents & libc::POLLIN != 0 {
             drain_fd(sig_r);
         }
 
         // Always drain the PTY, viewer or not: an undrained TUI stalls.
-        if pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+        if woke || pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut _, buf.len()) };
             if n > 0 {
                 let data = &buf[..n as usize];
@@ -509,7 +514,7 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
             }
         }
 
-        if pfds[1].revents & libc::POLLIN != 0 {
+        if woke || pfds[1].revents & libc::POLLIN != 0 {
             while let Ok((s, _)) = listener.accept() {
                 s.set_nonblocking(true).ok();
                 set_cloexec(s.as_raw_fd());
@@ -528,7 +533,7 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
         let mut dead = vec![false; clients.len()];
         for (i, c) in clients.iter_mut().enumerate() {
             let rev = pfds.get(3 + i).map_or(0, |p| p.revents); // clients accepted this round have no pollfd yet
-            if rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            if woke || rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                 let mut tmp = [0u8; 16 * 1024];
                 match c.stream.read(&mut tmp) {
                     Ok(0) => { dead[i] = true; continue }
