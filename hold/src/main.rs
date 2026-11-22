@@ -266,6 +266,20 @@ fn start(rest: &[String]) {
     if let Some(dir) = sock.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
+    // One holder per socket, for its whole life. Checking with a connect alone raced: two starts in the same moment
+    // both found nothing listening, the second replaced the first's socket file and died, and the first held its
+    // agent where nobody could reach it (11/22, fishing-codex-2). The kernel drops this lock when the holder dies.
+    let lock_path = sock.with_extension("lock");
+    let lock_fd = unsafe {
+        libc::open(CString::new(lock_path.as_os_str().as_encoded_bytes()).unwrap().as_ptr(),
+                   libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC, 0o600)
+    };
+    if lock_fd < 0 {
+        die(format!("lock {}: {}", lock_path.display(), io::Error::last_os_error()));
+    }
+    if unsafe { libc::flock(lock_fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        die(format!("{} is already held by a live holder", sock.display()));
+    }
     if UnixStream::connect(&sock).is_ok() {
         die(format!("{} is already held by a live holder", sock.display()));
     }

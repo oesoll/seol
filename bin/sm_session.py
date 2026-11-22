@@ -1003,6 +1003,7 @@ def attach(name, passive=False, screen=True):
     while shown, a sleep or a crash brings it straight back, but a deliberate `sm stop` (to save quota) is
     respected: it waits for a key here, or for something else to start it."""
     first = True
+    misses = 0
     while True:
         with name_lock(name):
             entry = load(name)
@@ -1036,7 +1037,16 @@ def attach(name, passive=False, screen=True):
             sys.stdout.buffer.write(b'\x1b[H\x1b[2J')  # the agent repaints its own screen
             sys.stdout.flush()
         first = False
-        subprocess.run([str(BIN / 'peer-hold'), 'attach', '--sock', entry['hold']] + (['--passive'] if passive else []))
+        began = time.monotonic()
+        code = subprocess.run([str(BIN / 'peer-hold'), 'attach', '--sock', entry['hold']] + (['--passive'] if passive else []),
+                              stderr=subprocess.DEVNULL if misses else None).returncode
+        # A holder that is running but cannot be reached refused every attach at once, and this loop printed the same
+        # line hundreds of times into the pane (11/22 fishing-codex-2). Say it once and back off.
+        if code and time.monotonic() - began < 1:
+            misses += 1
+            time.sleep(min(5, .5 * misses))
+        else:
+            misses = 0
 
 
 def view_state(name):
