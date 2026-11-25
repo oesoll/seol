@@ -1066,7 +1066,15 @@ def view_state(name):
     if entry.get('kind') == 'shell':
         return 'ready'
     row = peer_row(learn_session(entry))
-    return 'ready' if row and (row.get('observed') or 0) >= (entry.get('started') or 0) else 'waking'
+    if row and (row.get('observed') or 0) >= (entry.get('started') or 0):
+        return 'ready'
+    # A Codex that has not had its first message has no thread yet, so peer never registers it and it stayed "waking"
+    # for good: the pane sat under the wake veil although Codex was at its prompt (11/25 fishing-codex-4). Waking only
+    # hides an agent's first repaint; past that it is ready whether or not peer knows it yet.
+    return 'ready' if time.time() - (entry.get('started') or 0) > WAKE_GRACE else 'waking'
+
+
+WAKE_GRACE = 15  # seconds
 
 
 def watch_state(name, interval=.3, heartbeat=20, steady=2.0, settle=5.0):

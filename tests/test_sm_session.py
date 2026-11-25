@@ -603,6 +603,14 @@ class SmSessionTests(unittest.TestCase):
         raw = subprocess.run([sys.executable, str(BIN / 'sm-session'), 'screen', 'lane'], capture_output=True).stdout
         self.assertIn(b'agent claude', raw)
 
+    def test_an_agent_peer_never_registered_is_ready_once_its_screen_had_time(self):
+        # A Codex before its first message has no thread, so peer never lists it (11/25 fishing-codex-4).
+        self.spawn()
+        self.assertEqual(sm.view_state('lane'), 'waking')
+        entry = sm.load('lane'); entry['started'] = time.time() - sm.WAKE_GRACE - 1; sm.write(sm.entry_path('lane'), entry)
+        with patch.object(sm, 'peer_row', lambda e: None):
+            self.assertEqual(sm.view_state('lane'), 'ready')
+
     def test_state_watch_looks_fast_only_while_waking_or_just_changed(self):
         # A steady pane is looked at every 2 s; waking and the few seconds after a change stay at .3 s.
         states = iter(['waking', 'waking', 'ready', 'ready', 'ready', 'stopped'])
