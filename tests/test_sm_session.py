@@ -136,6 +136,20 @@ class SmSessionTests(unittest.TestCase):
         with patch.object(sm.socket, 'socket', Refusing):
             self.assertEqual(sm.status(sm.load('lane')), 'dead', 'a holder that is gone is still dead')
 
+    def test_resume_finds_the_conversation_with_content_under_the_same_holder(self):
+        # 11/25 fishing-codex-4: sm had learned an empty first conversation; the real one ran later under the holder.
+        self.spawn()
+        entry = sm.load('lane'); entry['session'] = 'empty-1'; sm.write(sm.entry_path('lane'), entry)
+        for sid, seen in (('empty-1', 1.0), ('real-2', 2.0)):
+            sm.peer_core.write(sm.peer_core.path('sessions', 'claude:' + sid),
+                               dict(id='claude:' + sid, session=sid, kind='claude', name='lane', hold=entry['hold'], observed=seen))
+        self.kill_holder()
+        with patch.object(sm, 'resumable', lambda e: e.get('session') == 'real-2'):
+            out = sm.resume('lane', timeout=.3)
+        self.assertEqual(out['action'], 'resumed')
+        self.assertIn('-ry real-2', self.tail())
+        self.assertEqual(sm.load('lane')['session'], 'real-2')
+
     def test_dead_session_resumes_by_name(self):
         self.spawn()
         entry = sm.load('lane'); entry['session'] = 'sid-1'; sm.write(sm.entry_path('lane'), entry)

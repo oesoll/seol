@@ -425,6 +425,13 @@ def _resume(entry, timeout=30, args=()):
     if entry['kind'] == 'shell':
         start_holder(entry, launcher('shell', entry.get('args', [])))  # a shell has no history to resume: start it again
         return result(entry, 'resumed')
+    if not any(a in RESUME_FLAGS for a in args) and not resumable(entry):
+        # The id sm learned first can be an empty conversation: a Codex opens one at start and the real one later
+        # (after a login), so a resume found "no conversation" and started over while the work sat in the other
+        # (11/25 fishing-codex-4). The conversations this holder ran are all in peer under its socket.
+        found = conversation_under_hold(entry)
+        if found:
+            entry['session'] = found
     if any(a in RESUME_FLAGS for a in args):  # the caller named the conversation: `sm spawn NAME -- -ry ID` on an ended name
         command, action = launcher(entry['kind'], resume_args(args)), 'resumed'
     elif resumable(entry) and entry['kind'] == 'omo':
@@ -442,6 +449,16 @@ def _resume(entry, timeout=30, args=()):
         entry.pop('session', None)  # that id led nowhere; learn the new one, or the next resume starts over again
     start_holder(entry, command)
     return result(entry, action, wait_registered(entry, timeout))
+
+
+def conversation_under_hold(entry):
+    """The most recently seen conversation of this holder that has something to resume, other than the one sm has."""
+    rows = [r for r in peer_core.sessions() if r.get('hold') == entry.get('hold') and r.get('kind') == entry.get('kind')
+            and r.get('session') and r.get('session') != entry.get('session')]
+    for row in sorted(rows, key=lambda r: r.get('observed') or 0, reverse=True):
+        if resumable(dict(entry, session=row['session'])):
+            return row['session']
+    return None
 
 
 def load(name):
