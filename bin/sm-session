@@ -68,10 +68,10 @@ Layout (tmux's windows and panes, as data on the machine where the workspace run
   sm ws move WS INDEX|first|last|up|down|--before WS|--after WS · sm ws rename WS NAME · sm ws select WS
                             the user's sidebar: order, the name the user sees, which one is on screen (from any machine)
   sm watch [--ws WS]        one JSON line per layout change (for apps; one ssh per remote workspace)
-  sm tab new [--name N] [--spawn NAME --kind K [-- args] | --attach NAME] [--focus]   one step: tab + its agent
+  sm tab new [--name N] [--spawn NAME --kind K [--env K=V]... [-- args] | --attach NAME] [--focus]   one step: tab + its agent
   sm tab select|close TAB | sm tab rename TAB NAME | sm tab ls
   sm tab move TAB INDEX|first|last|left|right | sm tab move TAB --before|--after TAB
-  sm split [PANE | --tab TAB] [--right|--down|--left|--up] [--size 0.3] [--spawn NAME --kind K [-- args] | --attach NAME | --shell] [--focus]
+  sm split [PANE | --tab TAB] [--right|--down|--left|--up] [--size 0.3] [--spawn NAME --kind K [--env K=V]... [-- args] | --attach NAME | --shell] [--focus]
                             --tab: beside that tab's focused pane; a tab that does not exist yet is made
   sm arrange [TAB] columns|rows|grid|main-left|main-top [--main PANE] [--size 0.6]
                             tmux select-layout in one step: side by side, stacked, tiles, or one main pane
@@ -447,6 +447,7 @@ def layout_command(verb, rest, as_json):
         if sub == 'new':
             p = argparse.ArgumentParser(prog='sm tab new'); p.add_argument('--name'); p.add_argument('--after')
             p.add_argument('--spawn'); p.add_argument('--kind', default='claude'); p.add_argument('--attach'); p.add_argument('--cwd')
+            p.add_argument('--env', action='append', default=[])  # as sm spawn --env K=V, for the agent it spawns
             p.add_argument('--focus', action='store_true', help="also bring the tab to the user's screen (default: leave the user's view as it is)")
             a = p.parse_args(args)
             if a.attach:
@@ -457,7 +458,7 @@ def layout_command(verb, rest, as_json):
             if a.spawn:
                 try:
                     ws = lay.load(name)
-                    value['session'] = sm.spawn(a.spawn, a.kind, a.cwd or ws['cwd'], pane=pane, env=['SM_WORKSPACE=' + name],
+                    value['session'] = sm.spawn(a.spawn, a.kind, a.cwd or ws['cwd'], pane=pane, env=['SM_WORKSPACE=' + name] + a.env,
                                                 args=extra, timeout=20)
                 except Exception:
                     try:
@@ -485,6 +486,7 @@ def layout_command(verb, rest, as_json):
         for d in ('right', 'down', 'left', 'up'):
             p.add_argument('--' + d, dest='where', action='store_const', const=d)
         p.add_argument('--size', type=float, default=0.5); p.add_argument('--spawn'); p.add_argument('--kind', default='claude')
+        p.add_argument('--env', action='append', default=[])  # as sm spawn --env K=V, for the agent it spawns
         p.add_argument('--attach'); p.add_argument('--shell', action='store_true'); p.add_argument('--cwd')
         p.add_argument('--tab', help='beside the focused pane of that tab; a tab that does not exist yet is made')
         p.add_argument('--focus', action='store_true', help="the new pane takes focus and its tab comes to the user's screen")
@@ -510,7 +512,7 @@ def layout_command(verb, rest, as_json):
         if a.spawn:
             try:
                 ws = lay.load(name)
-                spawned = sm.spawn(a.spawn, a.kind, a.cwd or ws['cwd'], pane=pane, env=['SM_WORKSPACE=' + name], args=extra,
+                spawned = sm.spawn(a.spawn, a.kind, a.cwd or ws['cwd'], pane=pane, env=['SM_WORKSPACE=' + name] + a.env, args=extra,
                                    parent=None, timeout=20)
             except Exception:
                 try:

@@ -188,6 +188,21 @@ class SmSessionTests(unittest.TestCase):
             sm.spawn('pathy', 'claude', str(self.work), env=['PATH=/app/bin:/usr/bin'], timeout=.3)
         self.assertIn('PATH=/home/u/bin:/usr/bin:/bin:/app/bin', self.tail('pathy'))
 
+    def test_tab_new_and_split_pass_env_to_the_agent_they_spawn(self):
+        # 11/27: an agent that needed a variable took sm spawn --env and then tab new --attach, two steps.
+        import sm_layout as lay
+        lay.ws_new('envws', self.work)
+        fake = self.temp / 'envagent'
+        fake.write_text('#!/bin/sh\necho "FOO=$FOO"; exec sleep 60\n'); fake.chmod(0o755)
+        env = dict(os.environ, SM_TEST_LAUNCHER=str(fake))
+        env.pop('SM_WORKSPACE', None)
+        for argv in (['tab', 'new', '--ws', 'envws', '--name', 'a', '--spawn', 'env-a', '--kind', 'shell', '--env', 'FOO=tab'],
+                     ['split', '--ws', 'envws', '--spawn', 'env-b', '--kind', 'shell', '--env', 'FOO=split']):
+            out = subprocess.run([sys.executable, str(BIN / 'sm-session')] + argv, env=env, capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn('FOO=tab', self.tail('env-a'))
+        self.assertIn('FOO=split', self.tail('env-b'))
+
     def test_stopped_stays_stopped_until_asked(self):
         self.spawn()
         entry = sm.load('lane'); entry['session'] = 'sid-2'; sm.write(sm.entry_path('lane'), entry)
