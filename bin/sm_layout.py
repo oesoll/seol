@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import secrets
 import time
+import unicodedata
 
 import sm_session as sm
 
@@ -118,12 +119,12 @@ def tab_new(ws_name, name=None, after=None, session=None, focus=False):
             tab, pane = first
             ws['panes'][pane] = dict(session=session, shell=False)
             if name:
-                tab['name'] = name
+                tab['name'] = nfc(name)
             if focus:
                 ws['active_tab'] = tab['id']
             return tab
         tab, pane = new_id('t'), new_id('p')
-        entry = dict(id=tab, name=name or session or 'tab' + str(len(ws['tabs']) + 1), focus=pane, zoom=None, root=dict(pane=pane))
+        entry = dict(id=tab, name=nfc(name) or session or 'tab' + str(len(ws['tabs']) + 1), focus=pane, zoom=None, root=dict(pane=pane))
         index = len(ws['tabs']) if after is None else find_tab(ws, after)[0] + 1
         ws['tabs'].insert(index, entry)
         ws['panes'][pane] = dict(session=session, shell=not session)
@@ -143,9 +144,16 @@ def untouched_shell(ws):
     return (tab, pane) if pane and info.get('shell') and not info.get('session') else None
 
 
+def nfc(text):
+    """One form for a name. The Mac hands Korean over decomposed at times (NFD), so a tab listed as 운영 was stored
+    as ᄋ ᅮ ᆫ ᄋ ᅧ ᆼ and `sm tab close 운영` typed composed found nothing (11/27 fine-821ebf54)."""
+    return unicodedata.normalize('NFC', text) if isinstance(text, str) else text
+
+
 def find_tab(ws, ref):
+    ref = nfc(ref)
     for i, tab in enumerate(ws['tabs']):
-        if ref in (tab['id'], tab['name']) or ref == str(i):
+        if ref in (tab['id'], nfc(tab['name'])) or ref == str(i):
             return i, tab
     names = [t['name'] for t in ws['tabs']]
     raise ValueError('no tab ' + str(ref) + ' in ' + ws['workspace'] + hint(str(ref), names) + '; tabs: ' + ', '.join(names))
@@ -163,7 +171,7 @@ def tab_select(ws_name, ref):
 
 def tab_rename(ws_name, ref, name):
     with editing(ws_name) as ws:
-        find_tab(ws, ref)[1]['name'] = name
+        find_tab(ws, ref)[1]['name'] = nfc(name)
 
 
 def tab_move(ws_name, ref, where):
@@ -408,7 +416,7 @@ def move(ws_name, target, to_tab, where='right', size=0.5, focus=False):
             raise ValueError(target + ' is already in tab ' + tab['name'])
         if leaves(tab['root']) == [pane]:
             if dest is None:  # the only pane into a tab of its own: that is a rename
-                tab['name'] = to_tab
+                tab['name'] = nfc(to_tab)
                 if focus:
                     ws['active_tab'] = tab['id']
                 return pane

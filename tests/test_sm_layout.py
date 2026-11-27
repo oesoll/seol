@@ -166,6 +166,18 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(len(ws['panes']), 1)
         self.assertEqual(ws['panes'][pane], {'session': 'agent-3', 'shell': False})
 
+    def test_korean_tab_names_match_however_they_were_composed(self):
+        # 11/27: 운영 stored decomposed (NFD, from the Mac) was not found when typed composed.
+        import unicodedata
+        nfd = unicodedata.normalize('NFD', '운영')
+        with lay.editing('flat') as ws:
+            ws['tabs'][0]['name'] = nfd          # as an older write left it
+        self.assertEqual(lay.find_tab(lay.load('flat'), '운영')[1]['id'], self.tab()['id'])
+        lay.tab_new('flat', unicodedata.normalize('NFD', '메인'))
+        self.assertIn('메인', [t['name'] for t in lay.load('flat')['tabs']])   # stored composed
+        lay.tab_close('flat', '메인')
+        self.assertNotIn('메인', [t['name'] for t in lay.load('flat')['tabs']])
+
     def test_tab_new_with_a_session_in_one_step(self):
         t = lay.tab_new('flat', None, None, 'w9')
         ws = lay.load('flat')
