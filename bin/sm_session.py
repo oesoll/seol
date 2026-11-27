@@ -987,6 +987,9 @@ def encode_keys(keys):
     return data
 
 
+KEY_GAP = .15  # seconds between the keys of one `sm keys`
+
+
 def keys(name, keys, wait=.8, lines=20):
     """Type into NAME's terminal, then return its screen. For an agent you started that is stuck on a screen peer
     cannot reach (a first-run question, before its first prompt). Read it first (sm tail): a choice that is
@@ -994,11 +997,17 @@ def keys(name, keys, wait=.8, lines=20):
     entry = load(name)
     if status(entry) != 'running':
         raise ValueError(name + ' is not running (' + status(entry) + '); sm resume ' + name)
-    data = encode_keys(keys)
-    with socket.socket(socket.AF_UNIX) as sock:
-        sock.settimeout(3)
-        sock.connect(entry['hold'])
-        sock.sendall(bytes([2]) + len(data).to_bytes(4, 'big') + data)  # INPUT (hold/PROTOCOL.md); no HELLO: size stays
+    # One key or text at a time. A TUI takes a burst of input as a paste, and an Enter inside a paste is a newline:
+    # `sm keys NAME "text" Enter` left the text unsent in Codex (11/27 orch-astra). Apart by 20 ms it submits; .15 s
+    # leaves room.
+    for i, key in enumerate(keys):
+        if i:
+            time.sleep(KEY_GAP)
+        data = encode_keys([key])
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(3)
+            sock.connect(entry['hold'])
+            sock.sendall(bytes([2]) + len(data).to_bytes(4, 'big') + data)  # INPUT (hold/PROTOCOL.md); no HELLO: size stays
     time.sleep(wait)
     return tail(name, lines)
 
