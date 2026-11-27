@@ -421,6 +421,8 @@ def layout_command(verb, rest, as_json):
         print(json.dumps(value, ensure_ascii=False, indent=None if as_json else 1)); return
     if verb == 'layout' and rest and not rest[0].startswith('-'):
         ws_flag = rest[0]; rest = rest[1:]
+    if verb == 'tab' and rest[:1] == ['ls'] and len(rest) == 2 and not rest[1].startswith('-') and not ws_flag:
+        ws_flag = rest[1]; rest = rest[:1]  # sm tab ls WS, as sm layout WS (11/27: typed that way, it failed)
     if verb in PANE_VERBS and not ws_flag and rest and not rest[0].startswith('-'):
         home = pane_home(rest[0])
         if home:
