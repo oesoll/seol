@@ -460,7 +460,10 @@ def layout_command(verb, rest, as_json):
                     value['session'] = sm.spawn(a.spawn, a.kind, a.cwd or ws['cwd'], pane=pane, env=['SM_WORKSPACE=' + name],
                                                 args=extra, timeout=20)
                 except Exception:
-                    lay.tab_close(name, tab['id'])  # all or nothing: no half-made tab
+                    try:
+                        lay.tab_close(name, tab['id'])  # all or nothing: no half-made tab
+                    except ValueError:
+                        lay.give_back(name, pane)  # it was the workspace's only, empty tab: keep it, as a shell again
                     raise
         elif sub in ('select', 'close') and len(args) == 1:
             (lay.tab_select if sub == 'select' else lay.tab_close)(name, args[0])
@@ -510,7 +513,10 @@ def layout_command(verb, rest, as_json):
                 spawned = sm.spawn(a.spawn, a.kind, a.cwd or ws['cwd'], pane=pane, env=['SM_WORKSPACE=' + name], args=extra,
                                    parent=None, timeout=20)
             except Exception:
-                lay.close(name, pane)
+                try:
+                    lay.close(name, pane)
+                except ValueError:
+                    lay.give_back(name, pane)  # the empty shell pane a fresh workspace gave it: a shell again
                 raise
             value = dict(pane=pane, session=spawned)
         else:

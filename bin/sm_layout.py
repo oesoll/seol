@@ -110,6 +110,18 @@ def tab_new(ws_name, name=None, after=None, session=None, focus=False):
             for other in ws['panes'].values():
                 if other.get('session') == session:
                     raise ValueError(session + ' is already shown in this workspace')
+        first = untouched_shell(ws)
+        if session and first:
+            # A workspace just made holds one empty shell pane in "main". Following `sm ws new`'s own hint
+            # (`sm tab new --name main --spawn …`) put a second "main" beside it (11/27 sm feedback): the agent
+            # takes that pane instead.
+            tab, pane = first
+            ws['panes'][pane] = dict(session=session, shell=False)
+            if name:
+                tab['name'] = name
+            if focus:
+                ws['active_tab'] = tab['id']
+            return tab
         tab, pane = new_id('t'), new_id('p')
         entry = dict(id=tab, name=name or session or 'tab' + str(len(ws['tabs']) + 1), focus=pane, zoom=None, root=dict(pane=pane))
         index = len(ws['tabs']) if after is None else find_tab(ws, after)[0] + 1
@@ -118,6 +130,17 @@ def tab_new(ws_name, name=None, after=None, session=None, focus=False):
         if focus:
             ws['active_tab'] = tab
     return entry
+
+
+def untouched_shell(ws):
+    """(tab, pane) of a workspace nothing has changed since `ws new`: one tab, one empty shell pane. Version 1 is the
+    one ws_new wrote, so a pane anyone has placed or split since does not count."""
+    if ws.get('version') != 1 or len(ws['tabs']) != 1 or len(ws['panes']) != 1:
+        return None
+    tab = ws['tabs'][0]
+    pane = tab['root'].get('pane')
+    info = ws['panes'].get(pane) or {}
+    return (tab, pane) if pane and info.get('shell') and not info.get('session') else None
 
 
 def find_tab(ws, ref):
@@ -264,6 +287,13 @@ def split(ws_name, target, where='right', size=0.5, session=None, shell=False, f
         raise ValueError('size is a fraction between 0.05 and 0.95 (e.g. 0.3 = 30%)')
     axis, after = DIRS[where]
     with editing(ws_name) as ws:
+        first = untouched_shell(ws)
+        if session and first and not target:
+            tab, pane = first  # a workspace just made: the agent takes its empty shell pane (see tab_new)
+            ws['panes'][pane] = dict(session=session, shell=False)
+            if focus:
+                ws['active_tab'] = tab['id']
+            return pane
         tab, pane = resolve(ws, target) if target else active_pane(ws)
         new = new_id('p')
         leaf, parent, index = locate(tab['root'], pane)
@@ -486,6 +516,14 @@ def shape(ws):
             text += ' zoomed ' + describe_pane(ws, tab, tab['zoom'])
         parts.append(text)
     return ws['workspace'] + '@' + ws.get('host', '?') + '  ' + ' · '.join(parts)
+
+
+def give_back(ws_name, pane):
+    """Undo a pane handed to an agent that then failed to start: the workspace's empty shell pane stays a shell
+    (its only tab or pane cannot be closed instead)."""
+    with editing(ws_name) as ws:
+        if pane in ws['panes']:
+            ws['panes'][pane] = dict(session=None, shell=True)
 
 
 def bind(ws_name, target, session):

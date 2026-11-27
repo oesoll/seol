@@ -148,6 +148,24 @@ class LayoutTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'prev neighbour'):
             lay.resize('flat', 'flat-main', width=.3, toward='prev')
 
+    def test_a_new_workspace_gives_its_empty_shell_pane_to_the_first_agent(self):
+        # 11/27: following sm ws new's hint (tab new --name main --spawn) made a second "main" beside the empty one.
+        lay.ws_new('fresh', self.temp / 'proj')
+        t = lay.tab_new('fresh', 'main', None, 'agent-1')
+        ws = lay.load('fresh')
+        self.assertEqual([x['name'] for x in ws['tabs']], ['main'])
+        self.assertEqual(list(ws['panes'].values()), [{'session': 'agent-1', 'shell': False}])
+        self.assertEqual(t['focus'], next(iter(ws['panes'])))
+        # once anything is in it, a new tab is a new tab
+        lay.tab_new('fresh', 'second', None, 'agent-2')
+        self.assertEqual([x['name'] for x in lay.load('fresh')['tabs']], ['main', 'second'])
+        # split on a fresh workspace takes the empty pane as well
+        lay.ws_new('fresh2', self.temp / 'proj')
+        pane = lay.split('fresh2', None, session='agent-3')
+        ws = lay.load('fresh2')
+        self.assertEqual(len(ws['panes']), 1)
+        self.assertEqual(ws['panes'][pane], {'session': 'agent-3', 'shell': False})
+
     def test_tab_new_with_a_session_in_one_step(self):
         t = lay.tab_new('flat', None, None, 'w9')
         ws = lay.load('flat')
