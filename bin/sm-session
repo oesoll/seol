@@ -92,6 +92,9 @@ Layout (tmux's windows and panes, as data on the machine where the workspace run
   --json on any command prints JSON. Talking to sessions is peer's job: peer say NAME "...".'''
 
 WORKER_HELP = "a team lead's worker: its harness's lead-only features off (Claude: the advisor)"
+# Read before these parsers see the arguments (layout_command), so listed here only to show in -h: an agent reading
+# `sm split -h` did not find it and took an envelope that used it for wrong (11/27 sm feedback).
+WS_HELP = 'the workspace (default: $SM_WORKSPACE inside an sm pane, else the one whose folder holds the cwd)'
 
 
 def split(target, host=None):
@@ -170,6 +173,19 @@ def where(name):
         return dict(name=entry['name'], host=peer_core.host(), workspace=ws, tab=None, tab_name=None,
                     pane=None, status=sm.status(entry), fine_tab=fine_tab, **screen_facts(entry))  # fine_tab: shown in that Fine tab
     raise ValueError('no session named ' + name + ' on ' + peer_core.host())
+
+
+def still_running(names):
+    """The sessions among names that run on. Closing a pane or workspace over one already ended (sm stop, an exit)
+    leaves nothing in the background, and saying it did sent agents looking for it (11/07 sm feedback)."""
+    alive = []
+    for name in names:
+        try:
+            if sm.status(sm.load(name)) in ('running', 'tmux'):
+                alive.append(name)
+        except ValueError:  # not a session on this machine (NAME@HOST in a pane): say nothing about it
+            pass
+    return alive
 
 
 def place(spec):
@@ -414,8 +430,9 @@ def layout_command(verb, rest, as_json):
             if not no_app and not is_app_host():
                 value['sidebar'] = to_app(['ws', 'rm', name + '@' + host], quiet=True)
             if not as_json:
-                print('removed workspace ' + name + (' — still running in the background: ' + ', '.join(value['sessions'])
-                                                      if value['sessions'] else '') + ('\n  ' + value['sidebar'] if value.get('sidebar') else ''))
+                running = still_running(value['sessions'])
+                print('removed workspace ' + name + (' — still running in the background: ' + ', '.join(running)
+                                                      if running else '') + ('\n  ' + value['sidebar'] if value.get('sidebar') else ''))
                 return
         elif sub in ('ls', 'list'):
             value = [dict(workspace=w['workspace'], host=w['host'], cwd=w['cwd'], tabs=len(w['tabs']), version=w['version']) for w in lay.ws_list()]
@@ -455,6 +472,7 @@ def layout_command(verb, rest, as_json):
         sub, args = (rest[0], rest[1:]) if rest else ('ls', [])
         if sub == 'new':
             p = argparse.ArgumentParser(prog='sm tab new'); p.add_argument('--name'); p.add_argument('--after')
+            p.add_argument('--ws', metavar='WS[@HOST]', help=WS_HELP)
             p.add_argument('--spawn'); p.add_argument('--kind', default='claude'); p.add_argument('--attach'); p.add_argument('--cwd')
             p.add_argument('--env', action='append', default=[])  # as sm spawn --env K=V, for the agent it spawns
             p.add_argument('--worker', action='store_true', help=WORKER_HELP)
@@ -493,6 +511,7 @@ def layout_command(verb, rest, as_json):
                              'sm tab select|close TAB | sm tab rename TAB NAME | sm tab move TAB INDEX|first|last|left|right|--before T|--after T | sm tab ls')
     elif verb == 'split':
         p = argparse.ArgumentParser(prog='sm split'); p.add_argument('target', nargs='?')
+        p.add_argument('--ws', metavar='WS[@HOST]', help=WS_HELP)
         for d in ('right', 'down', 'left', 'up'):
             p.add_argument('--' + d, dest='where', action='store_const', const=d)
         p.add_argument('--size', type=float, default=0.5); p.add_argument('--spawn'); p.add_argument('--kind', default='claude')
@@ -581,7 +600,7 @@ def layout_command(verb, rest, as_json):
             for i, pane in enumerate(lay.leaves(tab['root'])):
                 print('  ' + tab['name'] + '.' + str(i) + '  ' + pane + '  ' + lay.describe_pane(ws, tab, pane))
         return
-    left = sorted(shown_before - {i.get('session') for i in ws['panes'].values() if i.get('session')})
+    left = still_running(sorted(shown_before - {i.get('session') for i in ws['panes'].values() if i.get('session')}))
     if left:
         print('  still running in the background: ' + ', '.join(left) + ' (sm stop NAME ends one; sm split --attach NAME shows it again)')
     session = value.get('session') if isinstance(value, dict) else None

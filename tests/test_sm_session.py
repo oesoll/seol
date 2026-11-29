@@ -235,6 +235,20 @@ class SmSessionTests(unittest.TestCase):
         self.assertEqual(sent, [('far', 'note.txt', '~/inbox/note.txt'), ('far', 'note.txt', '~/renamed.txt'),
                                 ('far', 'note.txt', '~/fresh/note.txt')])
 
+    def test_a_shell_that_cannot_start_fails_the_spawn_and_tail_still_says_why(self):
+        with patch.object(sm, 'launcher', lambda kind, args: ['/bin/sh', '-c', 'echo "python: cannot open run.py"; exit 126']):
+            with self.assertRaisesRegex(ValueError, 'exited during startup: python: cannot open run.py'):
+                sm.spawn('dead-shell', 'shell', str(self.work), timeout=.3)
+        said = sm.tail('dead-shell').decode()
+        self.assertIn('python: cannot open run.py', said)
+        self.assertIn('dead-shell has ended (exit 126)', said)
+
+    def test_only_sessions_still_running_are_said_to_run_in_the_background(self):
+        still_running = runpy.run_path(str(BIN / 'sm-session'))['still_running']
+        self.spawn('on'); self.spawn('off')
+        sm.stop('off')
+        self.assertEqual(still_running(['on', 'off', 'not-here']), ['on'])
+
     def test_stopped_stays_stopped_until_asked(self):
         self.spawn()
         entry = sm.load('lane'); entry['session'] = 'sid-2'; sm.write(sm.entry_path('lane'), entry)

@@ -286,11 +286,17 @@ def start_holder(entry, command):
     return json.loads(result.stdout)
 
 
-def startup_failure(name):
-    """Say why a session died starting. `sm tail` cannot: it reads the holder, which is gone by then."""
+def screen_lines(name):
+    """The last screen as plain lines, for saying why a session ended once its holder (and its screen) is gone."""
     text = re.sub(r'\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\\\)|[()][A-Z0-9]|.)', '',
                   last_screen(name).decode(errors='replace'))
-    lines = [line.strip() for line in text.splitlines() if line.strip() and line.strip() != '>']
+    text = re.sub(r'[\x00-\x08\x0e-\x1f\x7f]', '', text)  # control bytes the escapes above leave (a stray CAN)
+    return [line.rstrip() for line in text.splitlines() if line.strip() and line.strip() != '>']
+
+
+def startup_failure(name):
+    """Say why a session died starting. `sm tail` cannot: it reads the holder, which is gone by then."""
+    lines = [line.strip() for line in screen_lines(name)]
     return name + ' exited during startup' + (': ' + lines[-1][:300] if lines else '') + '; last screen: sm screen ' + name
 
 
@@ -402,7 +408,15 @@ def spawn(name, kind, cwd, pane=None, visible=False, env=(), args=(), parent=Non
             entry['from_ws'] = os.environ['SM_WORKSPACE']
         write(entry_path(name), entry)
         start_holder(entry, launcher(kind, args))
-        return result(entry, 'spawned', None if kind == 'shell' else wait_registered(entry, timeout))
+        if kind == 'shell':
+            # A command that cannot start (exit 126, a missing file) ends at once, and `spawned` sent the agent to
+            # look for output that never came (11/07 sm feedback). A short look catches that; a real shell runs on.
+            for _ in range(5):
+                time.sleep(.1)
+                if status(entry) == 'ended':
+                    raise ValueError(startup_failure(name))
+            return result(entry, 'spawned')
+        return result(entry, 'spawned', wait_registered(entry, timeout))
 
 
 RESUME_FLAGS = ('-r', '-ry', '-yr', '--resume')
@@ -1017,7 +1031,13 @@ def tail(name, lines=40, raw=False):
     out = subprocess.run([str(BIN / 'peer-hold'), 'tail', '--sock', entry['hold'], '--lines', str(lines)] + (['--raw'] if raw else []),
                          capture_output=True, timeout=5)
     if out.returncode:
-        raise ValueError(out.stderr.decode(errors='replace').strip())
+        why = out.stderr.decode(errors='replace').strip()
+        kept = screen_lines(name) if not raw and status(entry) in ('ended', 'dead') else []
+        if kept:
+            # The holder is gone and took its screen with it, so an ended session showed only "has ended (exit 126)"
+            # and not why (11/07 sm feedback). The screen kept at exit still says it.
+            return ('\n'.join(kept[-lines:]) + '\n[' + why.replace(entry['hold'], name) + ']\n').encode()
+        raise ValueError(why)
     return out.stdout
 
 
