@@ -31,6 +31,8 @@ HELP = '''sm — sessions: where agents live and whether they are alive (tmux's 
   sm resume NAME[@HOST] [-- ARGS]   Bring NAME back (same engine session, same history); ARGS such as -m MODEL
                             apply to the resumed conversation. Spawning an ended name does the same.
   sm stop NAME[@HOST]       End NAME on purpose (stays ended; restore leaves it)
+  sm reparent NAME[@HOST] [LEAD[@HOST] | --none]   Put NAME under another lead (default: you), running or not;
+                            nothing restarts, the same conversation goes on
   sm ls [--host HOST] [--ws WS] [--background]
                             Sessions with status and peer state; --ws: under that workspace's folder,
                             --background: not shown in any pane (what a new pane can bring in)
@@ -173,6 +175,31 @@ def where(name):
         return dict(name=entry['name'], host=peer_core.host(), workspace=ws, tab=None, tab_name=None,
                     pane=None, status=sm.status(entry), fine_tab=fine_tab, **screen_facts(entry))  # fine_tab: shown in that Fine tab
     raise ValueError('no session named ' + name + ' on ' + peer_core.host())
+
+
+def lead_id(lead):
+    """HOST/ID of a lead, as sm spawn records the spawner: the caller itself, or a session peer can name."""
+    if not lead:
+        mine = peer_core.me(required=False)
+        if not mine:
+            raise ValueError('which lead? name one (sm reparent NAME LEAD) or run this from the lead itself')
+        return peer_core.host() + '/' + mine['id']
+    import importlib.machinery, importlib.util
+    loader = importlib.machinery.SourceFileLoader('peer_cli', str(Path(peer_core.__file__).with_name('peer')))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    cli = importlib.util.module_from_spec(spec)
+    loader.exec_module(cli)
+    row = cli.resolve(lead)
+    return row['host'] + '/' + row['id']
+
+
+def lead_label(parent):
+    """NAME@HOST for a HOST/ID parent when peer still knows it, else the id as recorded."""
+    if not parent:
+        return 'no lead'
+    owner, _, ident = parent.partition('/')
+    row = peer_core.read(peer_core.path('sessions', ident)) if owner == peer_core.host() else {}
+    return (row.get('name') or ident) + '@' + owner
 
 
 def still_running(names):
@@ -700,6 +727,23 @@ def main(argv):
             forward = [verb, name, '--json'] + (['--'] + extra if verb == 'resume' and extra else [])
             value = (sm.resume(name, args=extra) if verb == 'resume' else sm.stop(name)) if local else json.loads(sm.remote(host, forward))
             emit(value, as_json)
+    elif verb == 'reparent':
+        p = argparse.ArgumentParser(prog='sm reparent', description='Put NAME under another lead without restarting it.')
+        p.add_argument('name', metavar='NAME[@HOST]')
+        p.add_argument('lead', nargs='?', metavar='LEAD[@HOST]', help='the new lead (default: you)')
+        p.add_argument('--none', action='store_true', help='no lead')
+        p.add_argument('--id', help=argparse.SUPPRESS)  # HOST/ID, resolved by the caller (forwarded to NAME's machine)
+        a = p.parse_args(rest)
+        name, host = split(a.name)
+        parent = None if a.none else a.id or lead_id(a.lead)
+        if host != peer_core.host():
+            value = json.loads(sm.remote(host, ['reparent', name, '--json'] + (['--none'] if parent is None else ['--id', parent])))
+        else:
+            value = sm.reparent(name, parent)
+        if as_json:
+            emit(value, True)
+        else:
+            print('reparented · %s@%s · under %s (was %s)' % (value['name'], value['host'], lead_label(parent), lead_label(value.get('before'))))
     elif verb == 'ls':
         p = argparse.ArgumentParser(prog='sm ls'); p.add_argument('--host'); p.add_argument('--ws')
         p.add_argument('--background', action='store_true', help='only sessions not shown in any pane')
@@ -849,7 +893,7 @@ def main(argv):
     elif verb in LAYOUT_VERBS:
         layout_command(verb, rest, as_json)
     else:
-        known = ['spawn', 'attach', 'resume', 'stop', 'ls', 'tail', 'keys', 'feedback', 'usage', 'upgrade', 'run', 'cp', 'where', 'state', 'screen', 'restore', 'sleep',
+        known = ['spawn', 'attach', 'resume', 'stop', 'reparent', 'ls', 'tail', 'keys', 'feedback', 'usage', 'upgrade', 'run', 'cp', 'where', 'state', 'screen', 'restore', 'sleep',
                  'wake', 'awake', 'adopt', 'migrate', 'show'] + list(LAYOUT_VERBS)
         close = difflib.get_close_matches(verb, known, n=1, cutoff=.6)
         sys.exit('sm: no command ' + verb + ('; did you mean sm ' + close[0] + '?' if close else '') + ' (sm --help lists them)')

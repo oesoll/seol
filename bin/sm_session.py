@@ -491,6 +491,28 @@ def resume(name, timeout=30, args=()):
         return _resume(load(name), timeout, args)
 
 
+def reparent(name, parent):
+    """Put NAME under another lead (parent: HOST/ID as sm spawn records it, or None for no lead), running or not.
+    sm's record is what peer reads for a running session, so nothing restarts; the record's PEER_PARENT is what the
+    next start gets. The peer row changes now too: an idle Claude reports nothing until its next turn."""
+    with name_lock(name):
+        entry = load(name)
+        before = entry.get('parent')
+        entry['parent'] = parent
+        entry['env'] = [e for e in entry.get('env', []) if not e.startswith('PEER_PARENT=')] \
+            + (['PEER_PARENT=' + parent] if parent else [])
+        write(entry_path(name), entry)
+    row = raw_peer_row(entry)
+    if row:
+        file = peer_core.path('sessions', row['id'])
+        with peer_core.lock(file, .02):
+            current = peer_core.read(file)
+            if current:
+                current['parent'] = parent
+                peer_core.write(file, current)
+    return dict(result(entry, 'reparented', peer_row(entry)), before=before)
+
+
 def stop(name, timeout=10):
     entry = load(name)
     if status(entry) != 'running':

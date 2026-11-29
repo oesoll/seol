@@ -252,6 +252,29 @@ class SmSessionTests(unittest.TestCase):
         sm.stop('off')
         self.assertEqual(still_running(['on', 'off', 'not-here']), ['on'])
 
+    def test_reparent_moves_a_session_under_another_lead_without_restarting_it(self):
+        self.spawn('worker', parent='test/claude:old-lead')
+        entry = sm.load('worker')
+        entry['session'] = 'w1'; sm.write(sm.entry_path('worker'), entry)
+        peer_core.write(peer_core.path('sessions', 'claude:w1'), dict(id='claude:w1', session='w1', name='worker',
+                        kind='claude', state='idle', hold=entry['hold'], parent='test/claude:old-lead'))
+        holder = sm.read(Path(entry['hold']).with_suffix('.json')).get('holder')
+        value = sm.reparent('worker', 'test/claude:new-lead')
+        self.assertEqual((value['action'], value['before']), ('reparented', 'test/claude:old-lead'))
+        entry = sm.load('worker')
+        self.assertEqual(entry['parent'], 'test/claude:new-lead')
+        self.assertEqual([e for e in entry['env'] if e.startswith('PEER_PARENT=')], ['PEER_PARENT=test/claude:new-lead'])
+        self.assertEqual(peer_core.read(peer_core.path('sessions', 'claude:w1'))['parent'], 'test/claude:new-lead')
+        self.assertEqual(sm.status(entry), 'running')  # the same holder goes on
+        self.assertEqual(sm.read(Path(entry['hold']).with_suffix('.json')).get('holder'), holder)
+        # What the running agent's own hooks report from now on: sm's record, not the PEER_PARENT it started with.
+        env = dict(PEER_HOLD_SOCK=entry['hold'], PEER_NAME='worker', PEER_PARENT='test/claude:old-lead')
+        self.assertEqual(peer_core.sm_parent(env), 'test/claude:new-lead')
+        self.assertEqual(peer_core.sm_parent(dict(env, PEER_HOLD_SOCK='/elsewhere.sock')), 'test/claude:old-lead')
+        sm.reparent('worker', None)
+        self.assertEqual(peer_core.sm_parent(env), None)
+        self.assertFalse([e for e in sm.load('worker')['env'] if e.startswith('PEER_PARENT=')])
+
     def test_stopped_stays_stopped_until_asked(self):
         self.spawn()
         entry = sm.load('lane'); entry['session'] = 'sid-2'; sm.write(sm.entry_path('lane'), entry)
