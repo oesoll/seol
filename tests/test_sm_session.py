@@ -7,6 +7,7 @@ on resume is visible in `sm tail`. Run: python3 -I tests/sm/test_sm_session.py
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import signal
 import socket
@@ -202,6 +203,24 @@ class SmSessionTests(unittest.TestCase):
             self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn('FOO=tab', self.tail('env-a'))
         self.assertIn('FOO=split', self.tail('env-b'))
+
+    def test_tab_new_and_split_spawn_workers(self):
+        import sm_layout as lay
+        lay.ws_new('workers', self.work)
+        cli = runpy.run_path(str(BIN / 'sm-session'))['main']
+        with patch.object(sm, 'wait_registered', return_value=None), patch('builtins.print'):
+            cli(['tab', 'new', '--ws', 'workers', '--spawn', 'tab-worker', '--kind', 'claude', '--worker'])
+            cli(['split', '--ws', 'workers', '--spawn', 'split-worker', '--kind', 'claude', '--worker'])
+            cli(['split', '--ws', 'workers', '--spawn', 'codex-worker', '--kind', 'codex', '--worker', '--', '-m', 'm'])
+
+        panes = lay.load('workers')['panes']
+        for name in ('tab-worker', 'split-worker', 'codex-worker'):
+            with self.subTest(name=name):
+                entry = sm.load(name)
+                self.assertEqual(sm.status(entry), 'running')
+                self.assertEqual(panes[entry['pane']]['session'], name)
+                self.assertEqual(sm.ADVISOR_OFF in entry['env'], entry['kind'] == 'claude')
+        self.assertEqual(sm.load('codex-worker')['args'], ['-y', '-m', 'm'])
 
     def test_stopped_stays_stopped_until_asked(self):
         self.spawn()
