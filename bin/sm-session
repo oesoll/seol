@@ -222,7 +222,12 @@ def copy(src, dst):
             remote_ok(dh, ['mkdir', '-p', unpack]); remote_ok(dh, ['tar', '-C', unpack, '-xf', remote_tar])
             remote_ok(dh, ['mv', unpack + '/' + local.name, target]); remote_ok(dh, ['rm', '-rf', remote_tar, unpack])
         else:
-            deliver(dh, local, dp)
+            # like cp / scp: a file sent to a folder lands inside it under its own name. The relay wrote the folder's
+            # path itself and failed with "Is a directory" (sm feedback 11/17).
+            target = dp
+            if not sm.direct(dh) and (dp.endswith('/') or remote_test(dh, dp)):  # scp already does this
+                target = dp.rstrip('/') + '/' + local.name
+            deliver(dh, local, target)
 
 
 # tar without macOS metadata (provenance xattrs make Linux tar warn); env keeps Apple's copyfile out too

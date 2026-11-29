@@ -222,6 +222,19 @@ class SmSessionTests(unittest.TestCase):
                 self.assertEqual(sm.ADVISOR_OFF in entry['env'], entry['kind'] == 'claude')
         self.assertEqual(sm.load('codex-worker')['args'], ['-y', '-m', 'm'])
 
+    def test_a_file_sent_through_the_relay_into_a_folder_lands_inside_it(self):
+        (self.temp / 'cfg/hosts.json').write_text(json.dumps({'far': {'relay': 'hub'}}))
+        copy = runpy.run_path(str(BIN / 'sm-session'))['copy']
+        src = self.work / 'note.txt'; src.write_text('x')
+        sent = []
+        fakes = dict(deliver=lambda host, local, dst: sent.append((host, Path(local).name, dst)),
+                     remote_test=lambda host, path: path == '~/inbox')
+        with patch.dict(copy.__globals__, fakes), patch.object(copy.__globals__['sm'], 'direct', return_value=None):
+            for dst in ('far:~/inbox', 'far:~/renamed.txt', 'far:~/fresh/'):
+                copy(str(src), dst)
+        self.assertEqual(sent, [('far', 'note.txt', '~/inbox/note.txt'), ('far', 'note.txt', '~/renamed.txt'),
+                                ('far', 'note.txt', '~/fresh/note.txt')])
+
     def test_stopped_stays_stopped_until_asked(self):
         self.spawn()
         entry = sm.load('lane'); entry['session'] = 'sid-2'; sm.write(sm.entry_path('lane'), entry)
