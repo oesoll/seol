@@ -242,6 +242,9 @@ class SmSessionTests(unittest.TestCase):
         said = sm.tail('dead-shell').decode()
         self.assertIn('python: cannot open run.py', said)
         self.assertIn('dead-shell has ended (exit 126)', said)
+        # A one-shot that finished well is a success, however fast.
+        with patch.object(sm, 'launcher', lambda kind, args: ['/bin/sh', '-c', 'echo built']):
+            self.assertEqual(sm.spawn('quick', 'shell', str(self.work), timeout=.3)['action'], 'spawned')
 
     def test_only_sessions_still_running_are_said_to_run_in_the_background(self):
         still_running = runpy.run_path(str(BIN / 'sm-session'))['still_running']

@@ -410,11 +410,15 @@ def spawn(name, kind, cwd, pane=None, visible=False, env=(), args=(), parent=Non
         start_holder(entry, launcher(kind, args))
         if kind == 'shell':
             # A command that cannot start (exit 126, a missing file) ends at once, and `spawned` sent the agent to
-            # look for output that never came (11/07 sm feedback). A short look catches that; a real shell runs on.
+            # look for output that never came (11/07 sm feedback). A short look catches that; a real shell runs on,
+            # and a one-shot that finished well (exit 0) is a success, not a failure.
             for _ in range(5):
                 time.sleep(.1)
                 if status(entry) == 'ended':
-                    raise ValueError(startup_failure(name))
+                    code = Path(entry['hold']).with_suffix('.exit').read_text().strip()
+                    if code not in ('', '0'):
+                        raise ValueError(startup_failure(name) + ' (exit %s)' % code)
+                    break
             return result(entry, 'spawned')
         return result(entry, 'spawned', wait_registered(entry, timeout))
 
