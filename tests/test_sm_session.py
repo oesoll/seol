@@ -275,6 +275,16 @@ class SmSessionTests(unittest.TestCase):
         self.assertEqual(peer_core.sm_parent(env), None)
         self.assertFalse([e for e in sm.load('worker')['env'] if e.startswith('PEER_PARENT=')])
 
+    def test_ls_reads_the_peer_rows_once(self):
+        for i in range(4):
+            self.spawn('lane-%d' % i)  # none registered: each falls back to looking through every row
+        calls = []
+        real = peer_core.sessions
+        with patch.object(peer_core, 'sessions', lambda: calls.append(1) or real()):
+            listed = sm.ls()['sessions']
+        self.assertEqual(len(listed), 4)
+        self.assertLessEqual(len(calls), 1)
+
     def test_stopped_stays_stopped_until_asked(self):
         self.spawn()
         entry = sm.load('lane'); entry['session'] = 'sid-2'; sm.write(sm.entry_path('lane'), entry)

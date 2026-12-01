@@ -124,11 +124,11 @@ def status(entry):
     return 'dead'
 
 
-def learn_session(entry):
-    """Fill in the engine session id once the agent's hook has registered it with peer."""
+def learn_session(entry, every=None):
+    """Fill in the engine session id once the agent's hook has registered it with peer. every: see raw_peer_row."""
     if entry.get('session') or entry.get('kind') == 'shell':
         return entry
-    for row in peer_core.sessions():
+    for row in (every or peer_core.sessions)():
         if row.get('hold') == entry['hold'] and row.get('session'):
             entry['session'] = row['session']
             write(entry_path(entry['name']), entry)
@@ -136,16 +136,20 @@ def learn_session(entry):
     return entry
 
 
-def peer_row(entry):
+def peer_row(entry, every=None):
     """This session's peer row. A resume reuses the holder socket, so an older conversation's row can share it: prefer
     the row of this conversation, then the most recently observed. Taking the first match read a days-old row, and the
-    live harness-claude showed as gone and its pane stayed "waking" (11/08 sm feedback)."""
-    row = raw_peer_row(entry)
+    live harness-claude showed as gone and its pane stayed "waking" (11/08 sm feedback). every: see raw_peer_row."""
+    row = raw_peer_row(entry, every)
     return peer_core.public(row) if row else None
 
 
-def raw_peer_row(entry):
-    """peer_row as stored: the state it last reported, even when its process has since died (a reboot)."""
+def raw_peer_row(entry, every=None):
+    """peer_row as stored: the state it last reported, even when its process has since died (a reboot).
+
+    every: a function giving all peer rows, for a caller looking up many sessions (sm ls) to read them once. Each
+    session without a row at its known path read all of them again: 40 such of 494 made one `sm ls` take 0.8 s of
+    CPU, and Fine ran it every 1.4 s (12/01 sm feedback)."""
     sid = entry.get('session')
     if sid and entry.get('kind') in ('claude', 'codex', 'omo'):
         # The row of this conversation sits at a known path: read that one file. Scanning every row (691 on the Mac,
@@ -156,7 +160,7 @@ def raw_peer_row(entry):
             row = None
         if row:
             return row
-    rows = [row for row in peer_core.sessions()
+    rows = [row for row in (every or peer_core.sessions)()
             if (sid and row.get('session') == sid) or row.get('hold') == entry['hold']]
     if not rows:
         return None
@@ -963,9 +967,14 @@ def entries():
 
 def ls():
     rows = []
+    read = []
+    def every():
+        if not read:
+            read.append(peer_core.sessions())
+        return read[0]
     for entry in entries():
-        learn_session(entry)
-        row = peer_row(entry)
+        learn_session(entry, every)
+        row = peer_row(entry, every)
         rows.append(dict(result(entry, 'list', row), state=(row or {}).get('state')))
     return dict(sessions=rows, host=peer_core.host())
 
