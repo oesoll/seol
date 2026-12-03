@@ -33,7 +33,7 @@ HELP = '''sm — sessions: where agents live and whether they are alive (tmux's 
   sm stop NAME[@HOST]       End NAME on purpose (stays ended; restore leaves it)
   sm reparent NAME[@HOST] [LEAD[@HOST] | --none]   Put NAME under another lead (default: you), running or not;
                             nothing restarts, the same conversation goes on
-  sm ls [--host HOST] [--ws WS] [--background]
+  sm ls [--name NAME] [--host HOST] [--ws WS] [--background]
                             Sessions with status and peer state; --ws: under that workspace's folder,
                             --background: not shown in any pane (what a new pane can bring in)
   sm tail NAME[@HOST] [--lines N] [--raw]   Recent screen text without attaching
@@ -746,15 +746,18 @@ def main(argv):
             print('reparented · %s@%s · under %s (was %s)' % (value['name'], value['host'], lead_label(parent), lead_label(value.get('before'))))
     elif verb == 'ls':
         p = argparse.ArgumentParser(prog='sm ls'); p.add_argument('--host'); p.add_argument('--ws')
+        p.add_argument('--name', help='look up one exact session name')
         p.add_argument('--background', action='store_true', help='only sessions not shown in any pane')
         a = p.parse_args(rest)
         if a.ws and '@' in a.ws:
             a.ws, a.host = split(a.ws)
         if a.host and a.host != peer_core.host():
             forward = ['ls', '--json'] + (['--ws', a.ws] if a.ws else []) + (['--background'] if a.background else [])
+            if a.name is not None:
+                forward += ['--name', a.name]
             value = json.loads(sm.remote(a.host, forward))
         else:
-            value = sm.ls()
+            value = sm.ls(a.name)
             shown = {}
             for w in lay.ws_list():
                 for pane, info in w.get('panes', {}).items():
@@ -765,10 +768,6 @@ def main(argv):
             for row in value['sessions']:
                 row['shown_in'] = shown.get(row['name'])
                 row['pane'] = row['shown_in'].split(':', 1)[1] if row['shown_in'] else None
-                entry = sm.read(sm.entry_path(row['name']))
-                args = entry.get('args', [])
-                row['model'] = next((args[i + 1] for i, x in enumerate(args[:-1]) if x in ('--model', '-m')), None)
-                row['last_active'] = (row.get('peer') or {}).get('observed') or entry.get('started')
                 if ws and not (row['cwd'] == ws['cwd'] or row['cwd'].startswith(ws['cwd'].rstrip('/') + '/')):
                     continue
                 if a.background and row['shown_in']:

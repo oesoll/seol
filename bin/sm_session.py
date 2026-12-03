@@ -158,6 +158,8 @@ def raw_peer_row(entry, every=None):
             row = peer_core.read(peer_core.path('sessions', peer_core.session_key(entry['kind'], sid)))
         except ValueError:
             row = None
+        if row and row.get('state') == 'gone':
+            row = followed_conversation(entry, row, every) or row
         if row:
             return row
     rows = [row for row in (every or peer_core.sessions)()
@@ -165,6 +167,52 @@ def raw_peer_row(entry, every=None):
     if not rows:
         return None
     return max(rows, key=lambda row: (bool(sid) and row.get('session') == sid, row.get('observed') or 0))
+
+
+def followed_conversation(entry, ended, every=None):
+    """The conversation the same running agent moved on to, when the one sm knows has ended (/clear, /resume, a new
+    Codex thread): its row says gone while the agent works on under the same holder. sm then judged a live session
+    gone, `sm sleep` kept its whole workspace awake, and a wake would have resumed the cleared conversation (12/03:
+    six running Claude on the Mac). sm's record follows it, so a sleep and a resume use the conversation in use."""
+    process = ended.get('process')
+    if not entry.get('hold') or not process or not peer_core.alive(ended):
+        return None
+    # Claude names the conversation selected by this PID. A late SessionEnd for its old ID can even
+    # have a newer timestamp than the new session. Other engines and older Claudes use peer's rows.
+    current_sid = None
+    if entry['kind'] == 'claude':
+        config = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude')
+        current_sid = read(config / 'sessions' / ('%s.json' % process['pid'])).get('sessionId')
+    if current_sid:
+        if current_sid == entry.get('session'):
+            return None
+        try:
+            candidates = [peer_core.session(peer_core.session_key('claude', current_sid))]
+        except (ValueError, TypeError):
+            return None
+    else:
+        candidates = (every or peer_core.sessions)()
+    newer = [r for r in candidates
+             if r.get('hold') == entry['hold'] and r.get('kind') == entry['kind'] and r.get('session')
+             and r.get('process') == process and r.get('session') != entry.get('session') and r.get('state') != 'gone'
+             and (current_sid or (r.get('observed') or 0) > (ended.get('observed') or 0))]
+    if not newer:
+        return None
+    row = max(newer, key=lambda r: r.get('observed') or 0)
+    # A resume may already own this lock. In that case use the live ID for this read and let the
+    # next reader persist it. A concurrent reparent or fresh launch keeps its own fields.
+    file = entry_path(entry['name'])
+    try:
+        with peer_core.lock(state_dir() / 'locks' / (entry['name'] + '.lock'), timeout=0):
+            current = read(file)
+            if (current.get('session'), current.get('hold')) != (entry.get('session'), entry['hold']):
+                return None
+            current['session'] = row['session']
+            write(file, current)
+    except TimeoutError:
+        pass
+    entry['session'] = row['session']
+    return row
 
 
 def scope_prefix(sock):
@@ -965,17 +1013,25 @@ def entries():
     return [read(p) for p in sorted(folder.glob('*.json'))] if folder.exists() else []
 
 
-def ls():
+def ls(name=None):
     rows = []
-    read = []
+    snapshot = []
     def every():
-        if not read:
-            read.append(peer_core.sessions())
-        return read[0]
-    for entry in entries():
+        if not snapshot:
+            snapshot.append(peer_core.sessions())
+        return snapshot[0]
+    if name is None:
+        selected = entries()
+    else:
+        entry = read(entry_path(peer_core.valid_name(name)))
+        selected = [entry] if entry else []
+    for entry in selected:
         learn_session(entry, every)
         row = peer_row(entry, every)
-        rows.append(dict(result(entry, 'list', row), state=(row or {}).get('state')))
+        args = entry.get('args', [])
+        model = next((args[i + 1] for i, arg in enumerate(args[:-1]) if arg in ('--model', '-m')), None)
+        rows.append(dict(result(entry, 'list', row), state=(row or {}).get('state'), model=model,
+                         last_active=(row or {}).get('observed') or entry.get('started')))
     return dict(sessions=rows, host=peer_core.host())
 
 

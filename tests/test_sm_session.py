@@ -252,6 +252,15 @@ class SmSessionTests(unittest.TestCase):
         sm.stop('off')
         self.assertEqual(still_running(['on', 'off', 'not-here']), ['on'])
 
+    def test_list_one_session_keeps_the_full_row_without_scanning_other_entries(self):
+        self.spawn('one'); self.spawn('two')
+        expected = next(row for row in sm.ls()['sessions'] if row['name'] == 'one')
+        with patch.object(sm, 'entries', side_effect=AssertionError('read every session')):
+            self.assertEqual(sm.ls('one')['sessions'], [expected])
+            self.assertEqual(sm.ls('missing')['sessions'], [])
+            with self.assertRaises(ValueError):
+                sm.ls('../one')
+
     def test_reparent_moves_a_session_under_another_lead_without_restarting_it(self):
         self.spawn('worker', parent='test/claude:old-lead')
         entry = sm.load('worker')
@@ -284,6 +293,45 @@ class SmSessionTests(unittest.TestCase):
             listed = sm.ls()['sessions']
         self.assertEqual(len(listed), 4)
         self.assertLessEqual(len(calls), 1)
+
+    def test_sm_follows_the_conversation_the_running_agent_moved_on_to(self):
+        self.spawn('lead')
+        entry = sm.load('lead'); entry['session'] = 'before'; sm.write(sm.entry_path('lead'), entry)
+        me = peer_core.process(os.getpid())
+        base = dict(kind='claude', name='lead', hold=entry['hold'], process=me)
+        peer_core.write(peer_core.path('sessions', 'claude:before'),
+                        dict(base, id='claude:before', session='before', state='gone', observed=100))
+        self.assertEqual(sm.peer_row(sm.load('lead'))['state'], 'gone')  # nothing newer yet: it really ended
+        peer_core.write(peer_core.path('sessions', 'claude:after'),
+                        dict(base, id='claude:after', session='after', state='idle', observed=200))
+        row = sm.peer_row(sm.load('lead'))
+        self.assertEqual((row['session'], row['state']), ('after', 'idle'))
+        self.assertEqual(sm.load('lead')['session'], 'after')  # a sleep and a wake now use this one
+        # Another holder's conversation, or a dead one, is not followed.
+        other = dict(base, hold='/elsewhere.sock', id='claude:other', session='other', state='idle', observed=300)
+        peer_core.write(peer_core.path('sessions', 'claude:other'), other)
+        entry = sm.load('lead'); entry['session'] = 'before'; sm.write(sm.entry_path('lead'), entry)
+        peer_core.write(peer_core.path('sessions', 'claude:after'),
+                        dict(base, id='claude:after', session='after', state='idle', observed=200, process=dict(me, start=[0, 0])))
+        self.assertEqual(sm.peer_row(sm.load('lead'))['session'], 'before')
+        # A resume holding the name lock is not stalled by it.
+        with sm.name_lock('lead'):
+            peer_core.write(peer_core.path('sessions', 'claude:after'),
+                            dict(base, id='claude:after', session='after', state='idle', observed=200))
+            self.assertEqual(sm.peer_row(sm.load('lead'))['session'], 'after')
+
+        # The old SessionEnd can arrive after the new session has registered. Claude's own PID file
+        # identifies the selected conversation without opening the rest of peer's historical rows.
+        cfg = self.temp / 'claude'
+        (cfg / 'sessions').mkdir(parents=True)
+        sm.write(cfg / 'sessions' / ('%s.json' % me['pid']), {'sessionId': 'after'})
+        peer_core.write(peer_core.path('sessions', 'claude:before'),
+                        dict(base, id='claude:before', session='before', state='gone', observed=900))
+        entry = sm.load('lead'); entry['session'] = 'before'; sm.write(sm.entry_path('lead'), entry)
+        with patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(cfg)), \
+                patch.object(peer_core, 'sessions', side_effect=AssertionError('scanned history')):
+            self.assertEqual(sm.peer_row(entry)['session'], 'after')
+            self.assertEqual(sm.load('lead')['session'], 'after')
 
     def test_stopped_stays_stopped_until_asked(self):
         self.spawn()
