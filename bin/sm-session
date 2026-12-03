@@ -81,8 +81,10 @@ Layout (tmux's windows and panes, as data on the machine where the workspace run
                             (--main, else the first) with the rest beside/below it. Order and sessions stay.
   sm resize PANE [--width 0.4] [--height 0.3] [--toward next|prev]
                             share of its row / column; --toward: only that neighbour gives or takes (border drag)
-  sm focus PANE · sm zoom PANE · sm swap A B · sm close PANE · sm move PANE --tab TAB [--focus]
-                            move into a tab that does not exist makes it; moving a tab's only pane takes the tab along
+  sm focus PANE · sm zoom PANE · sm swap A B · sm close PANE
+  sm move PANE [--beside OTHER | --tab TAB] [--left|--right|--up|--down] [--size 0.5] [--focus]
+                            move beside OTHER, or give only a direction to move to the edge of PANE's tab
+                            --tab makes a missing tab; moving its last pane away removes the emptied tab
   sm show NAME[@HOST]       Put NAME (or a workspace) in front of the user on the Mac — from any machine
   What the user sees changes only when you ask: split, move, tab new and arrange leave the user's tab and focus where
   they were (tmux's -d); --focus, sm focus, sm tab select and sm show move them. Every change prints the new shape:
@@ -479,6 +481,22 @@ def layout_command(verb, rest, as_json):
         home = pane_home(rest[0])
         if home:
             ws_flag = home[0] + '@' + home[1]; rest = [home[2]] + rest[1:]
+    if verb == 'move':
+        p = argparse.ArgumentParser(prog='sm move', description="Move a pane beside another pane or to its tab's edge.")
+        p.add_argument('target', metavar='PANE')
+        dest = p.add_mutually_exclusive_group()
+        dest.add_argument('--beside', metavar='OTHER', help='split this pane in the given direction (default: right)')
+        dest.add_argument('--tab', metavar='TAB', help="move beside another tab's focused pane, or create the tab")
+        for d in ('right', 'down', 'left', 'up'):
+            p.add_argument('--' + d, dest='where', action='store_const', const=d,
+                           help=f"place on the {d} side (without a destination: the current tab's edge)")
+        p.add_argument('--size', type=float, default=0.5, help='fraction of the space the pane takes (default: 0.5)')
+        p.add_argument('--focus', action='store_true', help="bring that tab to the user's screen with the pane focused")
+        p.add_argument('--ws', metavar='WS[@HOST]', help=WS_HELP)
+        move_args = p.parse_args(rest)
+        if not (move_args.tab or move_args.beside or move_args.where):
+            p.error('give --beside OTHER, --tab TAB, or a direction')
+        ws_flag = move_args.ws or ws_flag
     name, host = pick_workspace(ws_flag)
     if host != peer_core.host():
         forward = [verb] + rest + ['--ws', name] + (['--json'] if as_json else [])
@@ -594,12 +612,8 @@ def layout_command(verb, rest, as_json):
             raise ValueError('usage: sm swap PANE PANE')
         lay.swap(name, rest[0], rest[1])
     elif verb == 'move':
-        p = argparse.ArgumentParser(prog='sm move'); p.add_argument('target'); p.add_argument('--tab', required=True)
-        for d in ('right', 'down', 'left', 'up'):
-            p.add_argument('--' + d, dest='where', action='store_const', const=d)
-        p.add_argument('--size', type=float, default=0.5)
-        p.add_argument('--focus', action='store_true', help="bring that tab to the user's screen with the pane focused")
-        a = p.parse_args(rest); value = dict(pane=lay.move(name, a.target, a.tab, a.where or 'right', a.size, focus=a.focus))
+        a = move_args
+        value = dict(pane=lay.move(name, a.target, a.tab, a.where or 'right', a.size, focus=a.focus, beside=a.beside))
     elif verb == 'arrange':
         p = argparse.ArgumentParser(prog='sm arrange', description='tmux select-layout: ' + ', '.join(sorted(set(lay.PRESETS.values()))))
         p.add_argument('words', nargs='+', metavar='[TAB] LAYOUT'); p.add_argument('--main'); p.add_argument('--size', type=float, default=0.6)

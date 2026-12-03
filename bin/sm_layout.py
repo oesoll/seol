@@ -10,6 +10,7 @@ Tree: leaf {"pane": id}; branch {"dir": "row"|"col", "children": [{"size": f, ..
 row = side by side (tmux split -h), col = stacked (split -v). Sizes in a branch sum to 1.
 """
 import contextlib
+from copy import deepcopy
 import difflib
 import math
 import fcntl
@@ -35,7 +36,7 @@ def ws_path(name):
 
 
 @contextlib.contextmanager
-def editing(name):
+def editing(name, *, skip_unchanged=False):
     """Lock, load, yield, bump version, save. Every change goes through here: one writer at a time."""
     p = ws_path(name)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -44,7 +45,10 @@ def editing(name):
         ws = sm.read(p)
         if not ws:
             raise ValueError('no workspace ' + name + '; sm ws new ' + name)
+        before = deepcopy(ws) if skip_unchanged else None
         yield ws
+        if ws == before:
+            return
         ws['version'] = ws.get('version', 0) + 1
         ws['updated'] = time.time()
         sm.write(p, ws)
@@ -288,12 +292,36 @@ def resolve(ws, ref):
 DIRS = {'right': ('row', 1), 'left': ('row', 0), 'down': ('col', 1), 'up': ('col', 0)}
 
 
+def check_split_size(size):
+    if not 0.05 <= size <= 0.95:
+        raise ValueError('size is a fraction between 0.05 and 0.95 (e.g. 0.3 = 30%)')
+
+
+def insert_pane(root, target, pane, where, size):
+    """Split target's share with pane, or split the entire root when target is None."""
+    axis, after = DIRS[where]
+    node, parent, index = (root, None, None) if target is None else locate(root, target)
+    fresh = dict(pane=pane, size=size)
+    if parent is not None and parent['dir'] == axis:
+        share = node['size']
+        node['size'] = share * (1 - size)
+        fresh['size'] *= share
+        parent['children'].insert(index + after, fresh)
+    else:
+        old = dict(node, size=1 - size)
+        branch = dict(dir=axis, children=[old, fresh] if after else [fresh, old])
+        if parent is None:
+            root = branch
+        else:
+            branch['size'] = node['size']
+            parent['children'][index] = branch
+    return normalize(root)
+
+
 def split(ws_name, target, where='right', size=0.5, session=None, shell=False, focus=False):
     """New pane beside target, taking `size` of target's space. Returns the new pane id.
     focus: the new pane takes the tab's focus and its tab comes to front (off by default, see tab_new)."""
-    if not 0.05 <= size <= 0.95:
-        raise ValueError('size is a fraction between 0.05 and 0.95 (e.g. 0.3 = 30%)')
-    axis, after = DIRS[where]
+    check_split_size(size)
     with editing(ws_name) as ws:
         first = untouched_shell(ws)
         if session and first and not target:
@@ -304,21 +332,7 @@ def split(ws_name, target, where='right', size=0.5, session=None, shell=False, f
             return pane
         tab, pane = resolve(ws, target) if target else active_pane(ws)
         new = new_id('p')
-        leaf, parent, index = locate(tab['root'], pane)
-        if parent is not None and parent['dir'] == axis:
-            share = parent['children'][index]['size']
-            parent['children'][index]['size'] = share * (1 - size)
-            parent['children'].insert(index + after, dict(pane=new, size=share * size))
-        else:
-            old = dict(pane=pane, size=1 - size)
-            fresh = dict(pane=new, size=size)
-            branch = dict(dir=axis, children=[old, fresh] if after else [fresh, old])
-            if parent is None:
-                tab['root'] = branch
-            else:
-                branch['size'] = parent['children'][index]['size']
-                parent['children'][index] = branch
-        tab['root'] = normalize(tab['root'])
+        tab['root'] = insert_pane(tab['root'], pane, new, where, size)
         ws['panes'][new] = dict(session=session, shell=bool(shell or not session))
         tab['zoom'] = None  # a new pane under a zoomed one would be invisible (tmux unzooms too)
         if focus:
@@ -401,46 +415,68 @@ def close(ws_name, target):
         return ws['panes']
 
 
-def move(ws_name, target, to_tab, where='right', size=0.5, focus=False):
-    """Move a pane (with its session) into another tab beside that tab's focused pane. A tab that does not
-    exist yet is made (\"put w1 in workers\" should just work); moving the only pane of a tab takes the tab
-    away with it, like tmux join-pane."""
-    with editing(ws_name) as ws:
+def move(ws_name, target, to_tab=None, where='right', size=0.5, focus=False, *, beside=None):
+    """Move pane beside a peer, to its tab's edge, or beside another tab's focused pane."""
+    check_split_size(size)
+    with editing(ws_name, skip_unchanged=True) as ws:
         tab, pane = resolve(ws, target)
-        info = ws['panes'][pane]
-        try:
-            dest = find_tab(ws, to_tab)[1]
-        except ValueError:
-            dest = None
-        if dest is tab:
-            raise ValueError(target + ' is already in tab ' + tab['name'])
-        if leaves(tab['root']) == [pane]:
-            if dest is None:  # the only pane into a tab of its own: that is a rename
-                tab['name'] = nfc(to_tab)
-                if focus:
-                    ws['active_tab'] = tab['id']
+        dest, anchor = tab, None
+        if beside is not None:
+            dest, anchor = resolve(ws, beside)
+            if pane == anchor:
                 return pane
-            i = ws['tabs'].index(tab)
-            ws['tabs'].pop(i)
-            if ws['active_tab'] == tab['id']:
-                ws['active_tab'] = dest['id']
-        else:
-            _, parent, index = locate(tab['root'], pane)
+        elif to_tab is not None:
+            try:
+                dest = find_tab(ws, to_tab)[1]
+            except ValueError:
+                dest = None
+            if dest is tab:
+                raise ValueError(target + ' is already in tab ' + tab['name'])
+            if dest is not None:
+                anchor = dest['focus']
+
+        root = deepcopy(tab['root'])
+        _, parent, index = locate(root, pane)
+        if parent is not None:
             parent['children'].pop(index)
-            tab['root'] = normalize(tab['root'])
-            if tab['focus'] == pane:
-                tab['focus'] = leaves(tab['root'])[0]
-            if tab.get('zoom') == pane:
-                tab['zoom'] = None
-        ws['panes'].pop(pane)
-    if dest is None:
-        return tab_new(ws_name, to_tab, None, info.get('session'), focus=focus)['focus'] if info.get('session') else \
-            _shell_tab(ws_name, to_tab, focus)
-    return split(ws_name, dest['focus'], where, size, info.get('session'), info.get('shell'), focus=focus)
+            remaining = normalize(root)
+        else:
+            remaining = None
 
+        if dest is tab:
+            if remaining is None:
+                return pane
+            moved = insert_pane(remaining, anchor, pane, where, size)
+            if moved == tab['root']:
+                return pane
+            tab['root'] = moved
+        else:
+            if dest is None:
+                if remaining is None:  # a lone pane keeps its tab when moving to a new tab name
+                    tab['name'] = nfc(to_tab)
+                    if focus:
+                        ws['active_tab'] = tab['id']
+                    return pane
+                dest = dict(id=new_id('t'), name=nfc(to_tab), focus=pane, zoom=None, root=dict(pane=pane))
+                ws['tabs'].append(dest)
+            else:
+                dest['root'] = insert_pane(dest['root'], anchor, pane, where, size)
+            if remaining is None:
+                ws['tabs'].remove(tab)
+                if ws['active_tab'] == tab['id']:
+                    ws['active_tab'] = dest['id']
+            else:
+                tab['root'] = remaining
+                if tab['focus'] == pane:
+                    tab['focus'] = leaves(remaining)[0]
+                if tab.get('zoom') == pane:
+                    tab['zoom'] = None
 
-def _shell_tab(ws_name, name, focus):
-    return tab_new(ws_name, name, focus=focus)['focus']
+        dest['zoom'] = None
+        if focus:
+            dest['focus'] = pane
+            ws['active_tab'] = dest['id']
+        return pane
 
 
 # ---------- arrange (tmux select-layout) ----------

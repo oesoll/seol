@@ -218,6 +218,77 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual([t['name'] for t in ws['tabs']], ['main', 'workers'], 'the emptied tab should go away')
         self.assertEqual([ws['panes'][p]['session'] for p in lay.leaves(ws['tabs'][1]['root'])], ['w1', 'w2'])
 
+    def test_move_docks_an_existing_pane_in_one_edit(self):
+        a, b, c = self.first, lay.new_id('p'), lay.new_id('p')
+
+        def branch(axis, *children):
+            return dict(dir=axis, children=[dict(node if isinstance(node, dict) else {'pane': node}, size=share)
+                                            for node, share in children])
+
+        start = branch('row', (a, .5), (b, .25), (c, .25))
+        even_pair = branch('row', (a, .25), (b, .25), (c, .5))
+        cases = (
+            ('same row', start, (a, '--beside', b, '--right'),
+             branch('row', (b, .25), (a, .25), (c, .5))),
+            ('perpendicular', start, (c, '--beside', a, '--down'),
+             branch('row', (branch('col', (a, .5), (c, .5)), .666667), (b, .333333))),
+            ('left of first', even_pair, (c, '--beside', a, '--left'),
+             branch('row', (c, .25), (a, .25), (b, .5))),
+            ('tab edge', start, (c, '--up', '--size', '.25'),
+             branch('col', (c, .25), (branch('row', (a, .666667), (b, .333333)), .75))),
+            ('cross tab', branch('row', (a, .6), (b, .4)), (c, '--beside', b, '--left', '--size', '.25'),
+             branch('row', (a, .6), (c, .1), (b, .3))),
+        )
+        main_id, solo_id = self.tab()['id'], lay.new_id('t')
+        for name, root, args, expected in cases:
+            with self.subTest(name=name):
+                with lay.editing('flat') as ws:
+                    ws['tabs'] = [dict(id=main_id, name='main', root=root, focus=a, zoom=None)]
+                    ws['panes'] = {pane: dict(session=f'agent-{i}', shell=False)
+                                   for i, pane in enumerate((a, b, c))}
+                    ws['active_tab'] = main_id
+                    if name == 'cross tab':
+                        ws['tabs'].append(dict(id=solo_id, name='solo', root=dict(pane=c), focus=c, zoom=c))
+                        ws['active_tab'] = solo_id
+                before = lay.load('flat')
+                value = self.move_cli(*args)
+                after = lay.load('flat')
+                self.assertEqual(value['pane'], args[0])
+                self.assertEqual(value['version'], before['version'] + 1)
+                self.assertEqual(after['version'], value['version'])
+                self.assertEqual(after['panes'], before['panes'])
+                self.assertEqual(after['active_tab'], main_id)
+                self.assertEqual(after['tabs'], [dict(id=main_id, name='main', root=expected, focus=a, zoom=None)])
+
+    def test_move_to_the_same_place_does_not_write(self):
+        b = lay.split('flat', self.first, 'right', .5, 'b')
+        lay.zoom('flat', 'b')
+        path = lay.ws_path('flat')
+        before = path.read_bytes()
+        version = lay.load('flat')['version']
+        for pane, direction in ((b, '--right'), (self.first, '--left')):
+            with self.subTest(pane=pane):
+                value = self.move_cli(pane, '--beside', 'flat-main', direction, '--focus')
+                self.assertEqual(value['pane'], pane)
+                self.assertEqual(value['version'], version)
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_move_help_works_outside_a_workspace(self):
+        env = dict(os.environ)
+        env.pop('SM_WORKSPACE', None)
+        for args in (('-h',), ('move', '-h')):
+            out = subprocess.run([sys.executable, str(BIN / 'sm-session'), *args], cwd=self.temp,
+                                 env=env, capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn('--beside OTHER', out.stdout)
+            self.assertIn('--size', out.stdout)
+
+    def move_cli(self, *args):
+        out = subprocess.run([sys.executable, str(BIN / 'sm-session'), 'move', *args, '--ws', 'flat', '--json'],
+                             capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
     def test_arrange_like_select_layout(self):
         for name in ('a', 'b', 'c', 'd'):
             lay.split('flat', 'flat-main', 'down', .5, name)
