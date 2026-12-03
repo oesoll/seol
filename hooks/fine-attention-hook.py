@@ -143,7 +143,26 @@ def send(cache):
                 return
 
 
-PEER_BIN = Path(__file__).resolve().parents[1] / 'bin'  # ~/.smux/bin beside ~/.smux/hooks (the Mac calls this through a link)
+def peer_bin():
+    """Where peer_core lives: bin/ beside hooks/ when installed (~/.smux), else the installed ~/.smux/bin, else the
+    seol checkout's peer/bin. The Mac runs this file from the checkout, where bin/ has no peer_core: every event
+    failed with ModuleNotFoundError (12/03: 3,190 an hour)."""
+    here = Path(__file__).resolve().parents[1]
+    for folder in (here / 'bin', Path.home() / '.smux' / 'bin', here / 'peer' / 'bin'):
+        if (folder / 'peer_core.py').is_file():
+            return folder
+    return None
+
+
+def peer_hook_registered(harness):
+    """peer install gives Claude and Codex a hook of their own (peer-hook). Then this one observing too only did the
+    same work twice per event, on the same locks."""
+    home = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude') / 'settings.json' if harness == 'claude' \
+        else Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex') / 'hooks.json'
+    try:
+        return 'peer-hook' in home.read_text()
+    except OSError:
+        return False
 
 
 def peer_step(event, harness):
@@ -151,10 +170,13 @@ def peer_step(event, harness):
 
     Lives in this hook instead of a hook of its own: Codex trusts hooks by command hash, so a
     new hook entry would sit untrusted until someone approves it in /hooks. Local files only."""
-    if harness not in ('claude', 'codex'):
+    if harness not in ('claude', 'codex') or peer_hook_registered(harness):
         return
+    folder = peer_bin()
+    if not folder:
+        return  # peer is not installed here
     try:
-        sys.path.insert(0, str(PEER_BIN))
+        sys.path.insert(0, str(folder))
         import peer_core
         row = peer_core.observe(event, harness)
         if row:

@@ -78,6 +78,26 @@ class DeliveryTests(unittest.TestCase):
         time.sleep(settle)
         return self.log.read_text().splitlines() if self.log.exists() else []
 
+    def test_peer_is_observed_once_and_found_wherever_it_is_installed(self):
+        home = self.root / 'home'
+        (home / '.claude').mkdir(parents=True)
+        settings = home / '.claude' / 'settings.json'
+        settings.write_text('{"hooks": {"Stop": [{"hooks": [{"command": "python3 /x/peer-hook --kind claude"}]}]}}')
+        old = os.environ.get('HOME')
+        os.environ['HOME'] = str(home)
+        try:
+            self.assertTrue(hook.peer_hook_registered('claude'))  # peer's own hook does it: not twice
+            settings.write_text('{}')
+            self.assertFalse(hook.peer_hook_registered('claude'))
+            self.assertFalse(hook.peer_hook_registered('codex'))  # no ~/.codex/hooks.json
+            found = hook.peer_bin()  # this checkout has bin/ without peer_core: it must look further
+            self.assertTrue(found is None or (found / 'peer_core.py').is_file())
+            (home / '.smux' / 'bin').mkdir(parents=True)
+            (home / '.smux' / 'bin' / 'peer_core.py').write_text('')
+            self.assertEqual(hook.peer_bin(), home / '.smux' / 'bin')
+        finally:
+            os.environ['HOME'] = old
+
     def test_turn_end_alone_sends_nothing(self):
         for kind in ('UserPromptSubmit', 'PostToolUse', 'Stop', 'SessionEnd'):
             self.run_hook({'hook_event_name': kind, 'last_assistant_message': '다 끝났어요.'})
