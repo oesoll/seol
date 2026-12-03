@@ -728,6 +728,47 @@ class SmSessionTests(unittest.TestCase):
             done = sm.sleep()['sleep']
         self.assertEqual(sorted(d['name'] for d in done if d['action'] == 'slept'), ['a', 'b'])
 
+    def test_an_agent_unused_for_days_sleeps_alone_in_an_awake_workspace(self):
+        import sm_layout as lay
+        lay.ws_new('busy', self.work)
+        now = time.time()
+        long_ago, yesterday, old = now - 4 * 86400, now - 86400, now - 70 * 60
+        rows = {'lead': dict(state='working', since=now),
+                'stale': dict(state='idle', since=now - 60),   # restarted a minute ago, last turn 4 days ago (below)
+                'fresh': dict(state='idle', since=old, turn_ok_at=yesterday),      # used yesterday
+                'restarted': dict(state='idle', since=old, turn_ok_at=None)}       # unknown: judged by idle_since
+        for name in rows:
+            self.spawn(name, env=['SM_WORKSPACE=busy'])
+            e = sm.load(name); e['session'] = 'sid-' + name; sm.write(sm.entry_path(name), e)
+            self.age(name)
+        # turn_ok_at lives on peer's own row, not the public one
+        hold = sm.load('stale')['hold']
+        peer_core.write(peer_core.path('sessions', 'claude:sid-stale'),
+                        dict(id='claude:sid-stale', session='sid-stale', kind='claude', hold=hold, turn_ok_at=long_ago))
+        # a row from before turn_ok_at: read from the conversation, then kept on the row
+        convo = self.work / 'old.jsonl'
+        convo.write_text(json.dumps({'type': 'assistant', 'timestamp': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now - 5 * 86400))})
+                         + '\n' + json.dumps({'type': 'summary', 'isMeta': True}) + '\n')
+        self.spawn('legacy', env=['SM_WORKSPACE=busy']); self.age('legacy')
+        e = sm.load('legacy'); e['session'] = 'sid-legacy'; sm.write(sm.entry_path('legacy'), e)
+        peer_core.write(peer_core.path('sessions', 'claude:sid-legacy'),
+                        dict(id='claude:sid-legacy', session='sid-legacy', kind='claude', hold=e['hold'], transcript=str(convo)))
+        rows['legacy'] = dict(state='idle', since=now - 60)
+        with patch.object(sm, 'peer_row', lambda e: rows.get(e['name'])):
+            plan = sm.sleep(dry_run=True)['sleep']
+            self.assertEqual(sorted((d['name'], d['unused_days']) for d in plan if d['action'] == 'would-sleep'),
+                             [('legacy', 5), ('stale', 4)])
+            self.assertAlmostEqual(peer_core.read(peer_core.path('sessions', 'claude:sid-legacy'))['turn_ok_at'],
+                                   now - 5 * 86400, delta=2)
+            self.assertIn('awake', [d['action'] for d in plan])  # the workspace itself stays up: its lead works
+            with patch.object(sm, 'looked_at', lambda e: e['name'] in ('stale', 'legacy')):
+                self.assertFalse([d for d in sm.sleep(dry_run=True)['sleep'] if d['action'] == 'would-sleep'])  # on screen
+            done = sm.sleep()['sleep']
+        self.assertEqual(sorted(d['name'] for d in done if d['action'] == 'slept'), ['legacy', 'stale'])
+        self.assertEqual(sm.status(sm.load('stale')), 'ended')
+        self.assertTrue(sm.load('stale').get('slept'))  # asleep, not stopped: a message wakes it
+        self.assertEqual(sm.status(sm.load('fresh')), 'running')
+
     def test_a_fine_tab_in_the_same_folder_is_not_part_of_the_workspace(self):
         import sm_layout as lay
         lay.ws_new('proj', self.work)

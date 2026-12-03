@@ -614,6 +614,10 @@ def _end(name, timeout=10):
 # resume as to keep, so it gives its memory back. +5 min lets Claude's idle compaction run first.
 # Waking is attach (opening the pane), a peer message, or the notch (sm reveal → attach).
 SLEEP_AFTER = 65 * 60
+# An agent nobody has used this long sleeps on its own, even in a workspace whose other members keep it awake. A busy
+# workspace (fishing, 30 agents) never slept as a whole, so agents last used a week or three ago ran on and filled the
+# Mac's memory (SEOL 12/03: "안쓰는건 재워줘. 호출 전까진 일어나지 않게. 한 3일 안쓴거부터"). A message still wakes one.
+UNUSED_AFTER = 3 * 86400
 SHELLS = {'bash', 'zsh', 'sh', 'fish', 'dash'}
 
 
@@ -721,10 +725,89 @@ def awake_prefixes():
         return []
 
 
-def sleep(after=SLEEP_AFTER, dry_run=False):
+def last_used(entry, row):
+    """When it last finished a turn. peer keeps that across restarts of the same conversation (turn_ok_at, on its own
+    row: the public row leaves it out); idle_since does not, and a harness upgrade restarted every idle agent, so a
+    week-old one looked used today. A row from before peer kept it is read once from the conversation and kept."""
+    raw = raw_peer_row(entry) or {}
+    when = raw.get('turn_ok_at') or row.get('turn_ok_at')
+    if not when and raw.get('id'):
+        when = transcript_last_turn(raw.get('transcript'), entry.get('kind'))
+        if when:
+            file = peer_core.path('sessions', raw['id'])
+            try:
+                with peer_core.lock(file, .02):
+                    current = peer_core.read(file)
+                    if current and not current.get('turn_ok_at'):
+                        current['turn_ok_at'] = when
+                        peer_core.write(file, current)
+            except TimeoutError:
+                pass
+    return when or idle_since(entry, row)
+
+
+def transcript_last_turn(path, kind, window=4 << 20):
+    """The time of the last user or agent message in a Claude transcript or a Codex rollout (the end only)."""
+    from datetime import datetime
+    try:
+        size = os.path.getsize(path)
+        with open(path, 'rb') as f:
+            f.seek(max(0, size - window))
+            lines = f.read().decode(errors='replace').splitlines()
+    except (OSError, TypeError):
+        return None
+    for line in reversed(lines):
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        body = item.get('payload') or {}
+        said = (item.get('type') in ('user', 'assistant') and not item.get('isMeta') and not item.get('isSidechain')) \
+            if kind == 'claude' else \
+            (item.get('type') == 'response_item' and body.get('type') == 'message' and body.get('role') in ('user', 'assistant')) \
+            or (item.get('type') == 'event_msg' and body.get('type') in ('user_message', 'agent_message'))
+        if said:
+            try:
+                return datetime.fromisoformat(item.get('timestamp', '').replace('Z', '+00:00')).timestamp()
+            except ValueError:
+                return None
+    return None
+
+
+def unused_alone(entry, row, now, unused):
+    """An agent idle and unused for days sleeps even when its workspace stays up. Only what a sleep would break keeps
+    it up: work in progress, the screen, background programs, nothing to resume. A restart a minute ago is not use."""
+    name = entry['name']
+    return bool(row and row['state'] == 'idle' and not entry.get('awake') and not any(name.startswith(p) for p in awake_prefixes())
+                and resumable(entry) and now - last_used(entry, row) >= unused and not looked_at(entry)
+                and not background_work(entry))
+
+
+def why_awake(entry, row, now, after):
+    """Why this member keeps its workspace awake, or None."""
+    name = entry['name']
+    if entry.get('awake'):
+        return name + ' is kept awake'
+    if any(name.startswith(p) for p in awake_prefixes()):
+        return name + ' matches awake_prefixes'  # e.g. lanes another program addresses by terminal, not by peer
+    if not row or row['state'] != 'idle':
+        return name + ' is ' + str((row or {}).get('state'))
+    if now - idle_since(entry, row) < after:
+        return name + ' was active %d min ago' % ((now - idle_since(entry, row)) / 60)
+    if not resumable(entry):
+        return name + ' has no conversation to resume'
+    if looked_at(entry):
+        return name + ' is on screen'
+    if background_work(entry):
+        return name + ' has background work'
+    return None
+
+
+def sleep(after=SLEEP_AFTER, dry_run=False, unused=UNUSED_AFTER):
     """Put whole workspaces to sleep once every agent in them has been idle past the prompt cache and nobody
     is looking at any of them; a busy or watched member keeps its workspace awake: the unit
-    that sleeps is the workspace. Background helpers outside any workspace are judged alone."""
+    that sleeps is the workspace. Background helpers outside any workspace are judged alone. A member unused past
+    `unused` sleeps alone even when its workspace stays awake."""
     done = []
     now = time.time()
     groups = {}
@@ -734,28 +817,26 @@ def sleep(after=SLEEP_AFTER, dry_run=False):
         groups.setdefault(workspace_of(entry) or 'solo:' + entry['name'], []).append(entry)
     for group, members in sorted(groups.items()):
         reason = None
+        rows = {}
         for entry in members:
-            name = entry['name']
-            row = peer_row(entry)
-            if entry.get('awake'):
-                reason = name + ' is kept awake'
-            elif any(name.startswith(p) for p in awake_prefixes()):
-                reason = name + ' matches awake_prefixes'  # e.g. lanes another program addresses by terminal, not by peer
-            elif not row or row['state'] != 'idle':
-                reason = name + ' is ' + str((row or {}).get('state'))
-            elif now - idle_since(entry, row) < after:
-                reason = name + ' was active %d min ago' % ((now - idle_since(entry, row)) / 60)
-            elif not resumable(entry):
-                reason = name + ' has no conversation to resume'
-            elif looked_at(entry):
-                reason = name + ' is on screen'
-            elif background_work(entry):
-                reason = name + ' has background work'
+            rows[entry['name']] = row = peer_row(entry)
+            reason = why_awake(entry, row, now, after)
             if reason:
                 break
         if reason:
             if not group.startswith('solo:') or not reason.endswith('min ago'):
                 done.append(dict(workspace=group, action='awake', reason=reason))
+            for entry in members:
+                row = rows.get(entry['name']) or peer_row(entry)
+                if unused_alone(entry, row, now, unused):
+                    days = int((now - last_used(entry, row)) / 86400)
+                    if dry_run:
+                        done.append(dict(workspace=group, name=entry['name'], action='would-sleep', unused_days=days))
+                        continue
+                    entry['slept'] = time.time()
+                    write(entry_path(entry['name']), entry)
+                    _end(entry['name'])
+                    done.append(dict(workspace=group, name=entry['name'], action='slept', unused_days=days))
             continue
         for entry in members:
             name = entry['name']

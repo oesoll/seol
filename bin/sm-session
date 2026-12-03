@@ -56,7 +56,8 @@ HELP = '''sm — sessions: where agents live and whether they are alive (tmux's 
   sm upgrade [--dry-run]    Restart sessions running an older claude/codex or harness than is installed, once idle
                             (5 min off screen, 30 on it), same conversation; Codex is kept at the latest release.
                             sm sleep does this every 10 min
-  sm sleep [--after MIN] [--dry-run]   End agents idle past the prompt cache (65 min); they wake on use:
+  sm sleep [--after MIN] [--unused-days 3] [--dry-run]   End agents idle past the prompt cache (65 min), a whole
+                            workspace at a time, and any agent unused for days alone; they wake on use:
                             opening the pane (attach), a peer message, or the notch. Runs every 10 min.
   sm wake NAME[@HOST]       Wake a sleeping session (peer does this when a message arrives)
   sm awake NAME[@HOST] [--off]   Never put NAME to sleep (customer lanes reached by tmux address, …)
@@ -781,9 +782,11 @@ def main(argv):
         p = argparse.ArgumentParser(prog='sm sleep'); p.add_argument('--after', type=int, default=sm.SLEEP_AFTER // 60,
                                                                      help='idle minutes (default: past the 1h prompt cache)')
         p.add_argument('--dry-run', action='store_true')
+        p.add_argument('--unused-days', type=float, default=sm.UNUSED_AFTER / 86400,
+                       help='an agent with no finished turn for this long sleeps even in an awake workspace (default 3)')
         p.add_argument('--no-upgrade', action='store_true', help='skip restarting idle sessions into a newer version')
         a = p.parse_args(rest)
-        value = sm.sleep(a.after * 60, a.dry_run)
+        value = sm.sleep(a.after * 60, a.dry_run, a.unused_days * 86400)
         if not a.no_upgrade:
             value.update(sm.upgrade(a.dry_run))  # the same 10-minute job keeps sessions on the installed version
         print(json.dumps(value, ensure_ascii=False, indent=None if as_json else 1))
