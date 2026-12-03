@@ -734,7 +734,7 @@ class SmSessionTests(unittest.TestCase):
         now = time.time()
         long_ago, yesterday, old = now - 4 * 86400, now - 86400, now - 70 * 60
         rows = {'lead': dict(state='working', since=now),
-                'stale': dict(state='idle', since=now - 60),   # restarted a minute ago, last turn 4 days ago (below)
+                'stale': dict(state='idle', since=old),        # last turn 4 days ago (on its own row, below)
                 'fresh': dict(state='idle', since=old, turn_ok_at=yesterday),      # used yesterday
                 'restarted': dict(state='idle', since=old, turn_ok_at=None)}       # unknown: judged by idle_since
         for name in rows:
@@ -753,7 +753,13 @@ class SmSessionTests(unittest.TestCase):
         e = sm.load('legacy'); e['session'] = 'sid-legacy'; sm.write(sm.entry_path('legacy'), e)
         peer_core.write(peer_core.path('sessions', 'claude:sid-legacy'),
                         dict(id='claude:sid-legacy', session='sid-legacy', kind='claude', hold=e['hold'], transcript=str(convo)))
-        rows['legacy'] = dict(state='idle', since=now - 60)
+        rows['legacy'] = dict(state='idle', since=old)
+        # woken a minute ago to be briefed: not put back to sleep before that reaches it
+        self.spawn('woken', env=['SM_WORKSPACE=busy'])
+        e = sm.load('woken'); e['session'] = 'sid-woken'; sm.write(sm.entry_path('woken'), e)
+        peer_core.write(peer_core.path('sessions', 'claude:sid-woken'),
+                        dict(id='claude:sid-woken', session='sid-woken', kind='claude', hold=e['hold'], turn_ok_at=long_ago))
+        rows['woken'] = dict(state='idle', since=now - 60)
         with patch.object(sm, 'peer_row', lambda e: rows.get(e['name'])):
             plan = sm.sleep(dry_run=True)['sleep']
             self.assertEqual(sorted((d['name'], d['unused_days']) for d in plan if d['action'] == 'would-sleep'),

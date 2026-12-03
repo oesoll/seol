@@ -774,13 +774,14 @@ def transcript_last_turn(path, kind, window=4 << 20):
     return None
 
 
-def unused_alone(entry, row, now, unused):
+def unused_alone(entry, row, now, unused, after=SLEEP_AFTER):
     """An agent idle and unused for days sleeps even when its workspace stays up. Only what a sleep would break keeps
-    it up: work in progress, the screen, background programs, nothing to resume. A restart a minute ago is not use."""
+    it up: work in progress, the screen, background programs, nothing to resume, and a start within `after`: a lead
+    that wakes a worker to brief it, or a message waking one, must reach it before the next look puts it back."""
     name = entry['name']
     return bool(row and row['state'] == 'idle' and not entry.get('awake') and not any(name.startswith(p) for p in awake_prefixes())
-                and resumable(entry) and now - last_used(entry, row) >= unused and not looked_at(entry)
-                and not background_work(entry))
+                and now - idle_since(entry, row) >= after and resumable(entry) and now - last_used(entry, row) >= unused
+                and not looked_at(entry) and not background_work(entry))
 
 
 def why_awake(entry, row, now, after):
@@ -828,7 +829,7 @@ def sleep(after=SLEEP_AFTER, dry_run=False, unused=UNUSED_AFTER):
                 done.append(dict(workspace=group, action='awake', reason=reason))
             for entry in members:
                 row = rows.get(entry['name']) or peer_row(entry)
-                if unused_alone(entry, row, now, unused):
+                if unused_alone(entry, row, now, unused, after):
                     days = int((now - last_used(entry, row)) / 86400)
                     if dry_run:
                         done.append(dict(workspace=group, name=entry['name'], action='would-sleep', unused_days=days))
