@@ -246,6 +246,25 @@ class SmSessionTests(unittest.TestCase):
         with patch.object(sm, 'launcher', lambda kind, args: ['/bin/sh', '-c', 'echo built']):
             self.assertEqual(sm.spawn('quick', 'shell', str(self.work), timeout=.3)['action'], 'spawned')
 
+    def test_a_long_command_a_codex_started_counts_as_background_work(self):
+        self.spawn('cx')
+        entry = sm.load('cx')
+        child = sm.read(Path(entry['hold']).with_suffix('.json'))['child']
+        def ps(rows):
+            text = '\n'.join('%d %d %s %s' % row for row in rows)
+            return patch.object(sm.subprocess, 'run', return_value=SimpleNamespace(stdout=text))
+        server = [(500, child, '01:00:00', '/opt/bin/codex'), (501, child, '59:59', '/opt/bin/codex')]
+        helpers = [(510, 500, '59:58', '/apps/node_repl'), (511, 500, '59:58', '/opt/bin/codex-code-mode-host')]
+        with ps(server + helpers):
+            self.assertFalse(sm.background_work(entry))  # only what the Codex runs for itself
+        with ps(server + helpers + [(520, 500, '39:00', '/usr/bin/caffeinate'), (521, 520, '39:00', '/usr/bin/timeout')]):
+            self.assertTrue(sm.background_work(entry))   # zsh -lc 'caffeinate … node runner' exec'd away its shell
+        with ps(server + [(530, 500, '59:55', '/opt/bin/some-mcp-server')]):
+            self.assertFalse(sm.background_work(entry))  # started with the Codex: a helper, not a job
+        with ps(server + [(540, 501, '05:00', '/bin/zsh')]):
+            self.assertTrue(sm.background_work(entry))   # a shell job, as before
+        self.assertEqual(sm.elapsed_seconds('1-02:03:04'), 93784)
+
     def test_only_sessions_still_running_are_said_to_run_in_the_background(self):
         still_running = runpy.run_path(str(BIN / 'sm-session'))['still_running']
         self.spawn('on'); self.spawn('off')

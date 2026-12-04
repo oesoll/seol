@@ -621,28 +621,54 @@ UNUSED_AFTER = 3 * 86400
 SHELLS = {'bash', 'zsh', 'sh', 'fish', 'dash'}
 
 
+# What a Codex runs beside itself for its own sake: the ChatGPT computer-use REPL, the code-mode host (and codex-*).
+CODEX_HELPERS = {'node_repl', 'codex-code-mode-host'}
+HELPER_GRACE = 30  # seconds: a helper starts with its Codex; a job the agent started comes later
+
+
+def elapsed_seconds(etime):
+    """ps etime ([[dd-]hh:]mm:ss) in seconds."""
+    days, _, clock = etime.strip().rpartition('-')
+    seconds = 0
+    for part in clock.split(':'):
+        seconds = seconds * 60 + int(part)
+    return seconds + int(days or 0) * 86400
+
+
 def background_work(entry):
     """True when something still runs under the agent besides its helpers: a background shell job, a dev
-    server. Ending the agent would end that too."""
+    server, a long command a Codex started. Ending the agent would end that too."""
     meta = read(Path(entry['hold']).with_suffix('.json'))
     if not meta:
         return False
-    out = subprocess.run(['ps', '-eo', 'pid=,ppid=,comm='], capture_output=True, text=True).stdout
+    out = subprocess.run(['ps', '-eo', 'pid=,ppid=,etime=,comm='], capture_output=True, text=True).stdout
     kids = {}
     for line in out.splitlines():
-        parts = line.split(None, 2)
-        if len(parts) == 3:
-            kids.setdefault(int(parts[1]), []).append((int(parts[0]), os.path.basename(parts[2].strip())))
+        parts = line.split(None, 3)
+        if len(parts) == 4:
+            try:
+                age = elapsed_seconds(parts[2])
+            except ValueError:
+                continue
+            kids.setdefault(int(parts[1]), []).append((int(parts[0]), age, os.path.basename(parts[3].strip())))
     agent_seen = False
-    stack = [meta['child']]
+    stack = [(meta['child'], None)]  # (pid, how long that pid has run if it is a codex)
     while stack:
-        pid = stack.pop()
-        for kid, name in kids.get(pid, []):
+        pid, codex_age = stack.pop()
+        for kid, age, name in kids.get(pid, []):
             if name in ('claude', 'codex') or re.fullmatch(r'\d+\.\d+\.\d+', name):
                 agent_seen = True
-            elif agent_seen and name in SHELLS:
+                stack.append((kid, age if name == 'codex' else None))
+                continue
+            if agent_seen and name in SHELLS:
                 return True
-            stack.append(kid)
+            # A Codex runs a command as `zsh -lc CMD` and zsh hands a single command its own process, so a long job
+            # sits right under the codex with no shell above it. An upgrade restarted one through a 28-hour lecture
+            # player it had started (12/04 sm feedback: the command ended with -1 and nobody was told).
+            if codex_age is not None and name not in CODEX_HELPERS and not name.startswith('codex') \
+                    and codex_age - age > HELPER_GRACE:
+                return True
+            stack.append((kid, None))
     return False
 
 
