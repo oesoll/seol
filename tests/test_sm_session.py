@@ -265,6 +265,37 @@ class SmSessionTests(unittest.TestCase):
             self.assertTrue(sm.background_work(entry))   # a shell job, as before
         self.assertEqual(sm.elapsed_seconds('1-02:03:04'), 93784)
 
+    def test_a_compressed_codex_rollout_is_a_conversation_to_resume(self):
+        import shutil as sh
+        home = self.temp / 'codex'
+        day = home / 'sessions' / '2026' / '11' / '21'; day.mkdir(parents=True)
+        plain = self.temp / 'r.jsonl'; plain.write_text('{"type":"session_meta"}\n{"type":"response_item"}\n')
+        entry = dict(kind='codex', session='01a1-old')
+        with patch.dict(os.environ, CODEX_HOME=str(home)):
+            self.assertFalse(sm.resumable(entry))
+            if sh.which('zstd'):
+                subprocess.run(['zstd', '-q', str(plain), '-o', str(day / 'rollout-2026-11-21T00-30-20-01a1-old.jsonl.zst')], check=True)
+                self.assertTrue(sm.resumable(entry))
+            empty = self.temp / 'e.jsonl'; empty.write_text('{"type":"session_meta"}\n')
+            (day / 'rollout-x-01a1-empty.jsonl').write_text(empty.read_text())
+            self.assertFalse(sm.resumable(dict(entry, session='01a1-empty')))  # no turn: Codex refuses it
+
+    def test_a_restarted_agent_in_a_new_conversation_is_followed(self):
+        self.spawn('cx')
+        entry = sm.load('cx'); entry['session'] = 'old'; sm.write(sm.entry_path('cx'), entry)
+        me = peer_core.process(os.getpid())
+        dead = dict(me, start=[0, 0])
+        base = dict(kind='claude', name='cx', hold=entry['hold'])
+        peer_core.write(peer_core.path('sessions', 'claude:old'), dict(base, id='claude:old', session='old', state='idle',
+                        observed=entry['started'] - 999, process=dead))           # before a reboot
+        peer_core.write(peer_core.path('sessions', 'claude:new'), dict(base, id='claude:new', session='new', state='idle',
+                        observed=entry['started'] + 5, process=me))               # what this start runs
+        self.assertEqual(sm.peer_row(sm.load('cx'))['session'], 'new')
+        self.assertEqual(sm.load('cx')['session'], 'new')
+        # learn_session takes this start's live conversation, not the first row under the holder
+        entry = sm.load('cx'); entry.pop('session'); sm.write(sm.entry_path('cx'), entry)
+        self.assertEqual(sm.learn_session(sm.load('cx'))['session'], 'new')
+
     def test_only_sessions_still_running_are_said_to_run_in_the_background(self):
         still_running = runpy.run_path(str(BIN / 'sm-session'))['still_running']
         self.spawn('on'); self.spawn('off')

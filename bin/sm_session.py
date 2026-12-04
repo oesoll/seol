@@ -128,11 +128,13 @@ def learn_session(entry, every=None):
     """Fill in the engine session id once the agent's hook has registered it with peer. every: see raw_peer_row."""
     if entry.get('session') or entry.get('kind') == 'shell':
         return entry
-    for row in (every or peer_core.sessions)():
-        if row.get('hold') == entry['hold'] and row.get('session'):
-            entry['session'] = row['session']
-            write(entry_path(entry['name']), entry)
-            break
+    # The conversation this start registered: alive and seen since the start. Taking the first row under the holder took
+    # an older conversation of an earlier start (rows sort by id), and sm then showed a working agent as gone (12/04).
+    rows = [r for r in (every or peer_core.sessions)() if r.get('hold') == entry['hold'] and r.get('session')
+            and (r.get('observed') or 0) >= (entry.get('started') or 0) and peer_core.alive(r)]
+    if rows:
+        entry['session'] = max(rows, key=lambda r: r.get('observed') or 0)['session']
+        write(entry_path(entry['name']), entry)
     return entry
 
 
@@ -158,7 +160,8 @@ def raw_peer_row(entry, every=None):
             row = peer_core.read(peer_core.path('sessions', peer_core.session_key(entry['kind'], sid)))
         except ValueError:
             row = None
-        if row and row.get('state') == 'gone':
+        # Ended, or its process is gone though the row still says idle (a reboot gives no SessionEnd).
+        if row and (row.get('state') == 'gone' or not peer_core.alive(row)):
             row = followed_conversation(entry, row, every) or row
         if row:
             return row
@@ -175,8 +178,16 @@ def followed_conversation(entry, ended, every=None):
     gone, `sm sleep` kept its whole workspace awake, and a wake would have resumed the cleared conversation (12/03:
     six running Claude on the Mac). sm's record follows it, so a sleep and a resume use the conversation in use."""
     process = ended.get('process')
-    if not entry.get('hold') or not process or not peer_core.alive(ended):
+    if not entry.get('hold') or not process:
         return None
+    if not peer_core.alive(ended):
+        # The holder started its agent again (a reboot, a wake, an upgrade) and that one is in another conversation.
+        live = [r for r in (every or peer_core.sessions)() if r.get('hold') == entry['hold'] and r.get('kind') == entry['kind']
+                and r.get('session') and r.get('session') != entry.get('session') and r.get('state') != 'gone'
+                and (r.get('observed') or 0) >= (entry.get('started') or 0) and peer_core.alive(r)]
+        if not live:
+            return None
+        return adopt_conversation(entry, max(live, key=lambda r: r.get('observed') or 0))
     # Claude names the conversation selected by this PID. A late SessionEnd for its old ID can even
     # have a newer timestamp than the new session. Other engines and older Claudes use peer's rows.
     current_sid = None
@@ -198,7 +209,11 @@ def followed_conversation(entry, ended, every=None):
              and (current_sid or (r.get('observed') or 0) > (ended.get('observed') or 0))]
     if not newer:
         return None
-    row = max(newer, key=lambda r: r.get('observed') or 0)
+    return adopt_conversation(entry, max(newer, key=lambda r: r.get('observed') or 0))
+
+
+def adopt_conversation(entry, row):
+    """Make row's conversation the one sm's record names for entry, and return row."""
     # A resume may already own this lock. In that case use the live ID for this read and let the
     # next reader persist it. A concurrent reparent or fresh launch keeps its own fields.
     file = entry_path(entry['name'])
@@ -715,14 +730,46 @@ def resumable(entry):
     if entry.get('kind') != 'codex':
         return True
     home = Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))
-    for f in (home / 'sessions').glob('*/*/*/rollout-*' + sid + '.jsonl'):
+    # Codex compresses an old rollout in place (.jsonl.zst) and opens it again on resume. Looking for .jsonl only, sm
+    # took every compressed conversation for none: those agents never slept, and a reboot started them over from their
+    # first prompt (12/04, fifteen on the Mac).
+    for f in (home / 'sessions').glob('*/*/*/rollout-*' + sid + '.jsonl*'):
+        if f.suffix not in ('.jsonl', '.zst'):
+            continue
         try:
-            with open(f, errors='replace') as stream:
-                if any('"response_item"' in line for line in stream):
-                    return True
+            if has_turn(f):
+                return True
         except OSError:
             pass
     return False
+
+
+def has_turn(path):
+    """Whether a Codex rollout (plain or zstd) records a turn. Reads from the start and stops at the first one."""
+    if path.suffix != '.zst':
+        with open(path, errors='replace') as stream:
+            return any('"response_item"' in line for line in stream)
+    try:
+        from compression import zstd  # Python 3.14
+        stream, proc = zstd.open(path, 'rb'), None
+    except ImportError:
+        tool = shutil.which('zstd')
+        if not tool:
+            return path.stat().st_size > 0  # cannot look inside; Codex only compresses what it wrote
+        proc = subprocess.Popen([tool, '-dcq', str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        stream = proc.stdout
+    found, tail = False, b''
+    with stream:
+        while not found:
+            chunk = stream.read(1 << 16)
+            if not chunk:
+                break
+            found = b'"response_item"' in tail + chunk
+            tail = chunk[-32:]
+    if proc:
+        proc.kill()
+        proc.wait()
+    return found
 
 
 def holder_status(entry):
