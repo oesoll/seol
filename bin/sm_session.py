@@ -616,7 +616,7 @@ def _end(name, timeout=10):
 SLEEP_AFTER = 65 * 60
 # An agent nobody has used this long sleeps on its own, even in a workspace whose other members keep it awake. A busy
 # workspace (fishing, 30 agents) never slept as a whole, so agents last used a week or three ago ran on and filled the
-# Mac's memory (SEOL 12/03: "안쓰는건 재워줘. 호출 전까진 일어나지 않게. 한 3일 안쓴거부터"). A message still wakes one.
+# Mac's memory (12/03: agents unused for three days should sleep until something calls them). A message still wakes one.
 UNUSED_AFTER = 3 * 86400
 SHELLS = {'bash', 'zsh', 'sh', 'fish', 'dash'}
 

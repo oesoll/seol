@@ -255,7 +255,7 @@ fn signal_pipe(signals: &[libc::c_int]) -> RawFd {
 /// queue is small (about 1 KB on macOS, 4 KB on Linux) and an agent busy writing does not read it. The holder used
 /// to wait here until a whole paste was written; meanwhile nothing drained the agent's output, the agent blocked
 /// on its own write and never read the paste, and both waited on each other for good (12/04, reproduced with an
-/// 8 KB paste into an agent writing 64 KB; the same shape as 11/22 fishing-codex-3).
+/// 8 KB paste into an agent writing 64 KB; the same shape as a pane that froze on 11/22).
 fn feed_input(master: RawFd, input: &mut VecDeque<u8>) {
     while !input.is_empty() {
         let (front, _) = input.as_slices();
