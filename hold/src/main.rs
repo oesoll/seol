@@ -27,6 +27,7 @@ const T_TAIL: u8 = 5; // client → holder: ask for the replay ring
 const T_TAIL_R: u8 = 13; // holder → client: ring bytes
 
 const MAX_CLIENT_BACKLOG: usize = 8 << 20; // a viewer this far behind is dropped, the agent never waits
+const MAX_INPUT_BACKLOG: usize = 8 << 20; // an agent this far behind is not reading at all; more input for it is dropped
 const SCREEN_MAGIC: &[u8] = b"PHSC\x01"; // followed by cols/rows u16 BE, then frozen ANSI snapshot
 
 fn usage() -> ! {
@@ -250,6 +251,33 @@ fn signal_pipe(signals: &[libc::c_int]) -> RawFd {
     }
     fds[0]
 }
+/// Hand the agent as much of its queued input as the pty takes right now, never waiting for room. A pty's input
+/// queue is small (about 1 KB on macOS, 4 KB on Linux) and an agent busy writing does not read it. The holder used
+/// to wait here until a whole paste was written; meanwhile nothing drained the agent's output, the agent blocked
+/// on its own write and never read the paste, and both waited on each other for good (12/04, reproduced with an
+/// 8 KB paste into an agent writing 64 KB; the same shape as 11/22 fishing-codex-3).
+fn feed_input(master: RawFd, input: &mut VecDeque<u8>) {
+    while !input.is_empty() {
+        let (front, _) = input.as_slices();
+        let n = unsafe { libc::write(master, front.as_ptr() as *const _, front.len()) };
+        if n > 0 {
+            input.drain(..n as usize);
+            continue;
+        }
+        if n == 0 {
+            return;
+        }
+        match io::Error::last_os_error().kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock => return, // full: the loop polls for room and comes back
+            _ => {
+                input.clear(); // the agent's side of the pty is closed; the loop is about to reap it
+                return;
+            }
+        }
+    }
+}
+
 fn drain_fd(fd: RawFd) {
     let mut b = [0u8; 64];
     while unsafe { libc::read(fd, b.as_mut_ptr() as *mut _, b.len()) } > 0 {}
@@ -429,6 +457,8 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
     let mut next_id: u64 = 0;
     let mut exit_code: Option<i32> = None;
     let mut buf = vec![0u8; 64 * 1024];
+    // What viewers typed or pasted and the pty has not taken yet (see feed_input).
+    let mut input: VecDeque<u8> = VecDeque::new();
 
     loop {
         // Reap the child; once it's gone, drain what's left and say so.
@@ -469,7 +499,7 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
         }
 
         let mut pfds = vec![
-            libc::pollfd { fd: master, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: master, events: libc::POLLIN | if input.is_empty() { 0 } else { libc::POLLOUT }, revents: 0 },
             libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: sig_r, events: libc::POLLIN, revents: 0 },
         ];
@@ -568,7 +598,9 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
                                     }
                                 }
                             }
-                            raw_write_all(master, &p)
+                            if input.len() + p.len() <= MAX_INPUT_BACKLOG {
+                                input.extend(p.iter());
+                            }
                         }
                         T_RESIZE => {
                             if let Some((nc, nr)) = read_size(&p) {
@@ -611,6 +643,7 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
                 }
             }
         }
+        feed_input(master, &mut input);
         let mut i = 0;
         clients.retain(|_| { let keep = !dead[i]; i += 1; keep });
         // The owner left: the most recent remaining active viewer takes over the size.

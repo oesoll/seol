@@ -298,6 +298,59 @@ def test_size_follows_the_typing_viewer_and_passive_never_sets_it():
     b.close(); p.close()
 
 
+# The agent in the flood test: raw mode, so every byte reaches it as typed. Its first read is answered with far more
+# output than a pty buffers, the rest with a little; at the end it says how many bytes arrived and their hash.
+FLOOD_AGENT = r'''
+import hashlib, os, sys, time, tty
+tty.setraw(0)
+want, seen, digest = int(sys.argv[1]), 0, hashlib.sha256()
+os.write(1, b'READY')
+while seen < want:
+    data = os.read(0, 64)
+    if not data:
+        break
+    digest.update(data)
+    os.write(1, b'x' * (256 * 1024 if seen == 0 else 256))
+    seen += len(data)
+os.write(1, ('GOT %d %s.' % (seen, digest.hexdigest())).encode())
+time.sleep(30)
+'''
+
+
+def test_long_input_while_the_agent_writes_never_wedges_the_holder():
+    # A paste longer than the pty's input queue (about 1 KB on macOS, 4 KB on Linux) that lands while the agent is
+    # busy writing. The holder used to write the whole paste before it read the pty again: the agent blocked on its
+    # full output, never read the paste, and both waited on each other for good — no viewer, status or tail got
+    # an answer after that.
+    import hashlib
+    paste = b'0123456789abcdef' * 4096  # 64 KB
+    sock, _ = start('fl', sys.executable, '-c', FLOOD_AGENT, str(len(paste)))
+    v = Viewer(sock)
+    assert v.read_until('READY'), v.buf[-200:]
+    began = time.time()
+    os.set_blocking(v.fd, False)
+    left, tail, asked = paste, b'', False
+    want = ('GOT %d %s.' % (len(paste), hashlib.sha256(paste).hexdigest())).encode()
+    while want not in tail and time.time() - began < 20:
+        r, w, _ = select.select([v.fd], [v.fd] if left else [], [], 0.05)
+        if r:
+            try:
+                tail = (tail + os.read(v.fd, 1 << 16))[-200:]
+            except BlockingIOError:
+                pass
+        if w:
+            try:
+                left = left[os.write(v.fd, left[:1024]):]
+            except BlockingIOError:
+                pass
+        if not asked and time.time() - began > 0.5:
+            asked = True  # in the middle of it the holder still answers
+            st = subprocess.run([BIN, 'status', '--sock', sock], capture_output=True, text=True, timeout=10)
+            assert st.returncode == 0, 'holder stopped answering during the paste: ' + st.stderr.strip()
+    assert want in tail, 'the paste did not arrive whole: %d bytes unsent, saw %r' % (len(left), tail[-90:])
+    v.close()
+
+
 def main():
     tests = [v for k, v in globals().items() if k.startswith('test_')]
     failed = 0
