@@ -1380,9 +1380,10 @@ def attach(name, passive=False, screen=True):
             misses = 0
 
 
-def view_state(name):
+def view_state(name, every=None):
     """What a screen should show for NAME: asleep (dim it, opening wakes it), stopped (dim it, a key wakes it),
-    waking (process up, its screen not yet stood up — keep the old frame), ready (usable), tmux, gone."""
+    waking (process up, its screen not yet stood up — keep the old frame), ready (usable), tmux, gone.
+    every: see raw_peer_row."""
     try:
         entry = load(name)
     except ValueError:
@@ -1396,7 +1397,7 @@ def view_state(name):
         return 'asleep' if entry.get('slept') else 'stopped'
     if entry.get('kind') == 'shell':
         return 'ready'
-    row = peer_row(learn_session(entry))
+    row = peer_row(learn_session(entry, every), every)
     if row and (row.get('observed') or 0) >= (entry.get('started') or 0):
         return 'ready'
     # A Codex that has not had its first message has no thread yet, so peer never registers it and it stayed "waking"
@@ -1432,6 +1433,14 @@ def watch_states(fd, interval=.3, heartbeat=20, steady=2.0, settle=5.0):
     Ends when `fd` closes (the app went away). Same lines and pacing per name as watch_state."""
     import select
     watched, pending = {}, b''
+    snapshot = None
+
+    def every():
+        nonlocal snapshot
+        if snapshot is None:
+            snapshot = peer_core.sessions()
+        return snapshot
+
     while True:
         now = time.monotonic()
         busy = any(w['seen'] == 'waking' or now - w['changed'] < settle for w in watched.values())
@@ -1448,8 +1457,10 @@ def watch_states(fd, interval=.3, heartbeat=20, steady=2.0, settle=5.0):
                     watched.setdefault(text[1:], dict(seen=None, beat=0.0, changed=now))
                 elif text[:1] == '-':
                     watched.pop(text[1:], None)
+        # Only fallback lookups need the registry; share their scan for this poll, never across polls.
+        snapshot = None
         for name, w in list(watched.items()):
-            state = view_state(name)
+            state = view_state(name, every)
             now = time.monotonic()
             if state != w['seen']:
                 w['changed'] = now

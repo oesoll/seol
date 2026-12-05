@@ -845,7 +845,7 @@ class SmSessionTests(unittest.TestCase):
         self.spawn()
         entry = sm.load('lane'); entry['session'] = 'sid-st'; sm.write(sm.entry_path('lane'), entry)
         self.assertEqual(sm.view_state('lane'), 'waking')  # up, but its screen has not stood up (not registered)
-        with patch.object(sm, 'peer_row', lambda e: dict(state='idle', observed=time.time() + 1, since=time.time())):
+        with patch.object(sm, 'peer_row', lambda e, every=None: dict(state='idle', observed=time.time() + 1, since=time.time())):
             self.assertEqual(sm.view_state('lane'), 'ready')
         time.sleep(.3)
         sm.stop('lane')
@@ -864,7 +864,7 @@ class SmSessionTests(unittest.TestCase):
         self.spawn()
         self.assertEqual(sm.view_state('lane'), 'waking')
         entry = sm.load('lane'); entry['started'] = time.time() - sm.WAKE_GRACE - 1; sm.write(sm.entry_path('lane'), entry)
-        with patch.object(sm, 'peer_row', lambda e: None):
+        with patch.object(sm, 'peer_row', return_value=None):
             self.assertEqual(sm.view_state('lane'), 'ready')
 
     def test_state_watch_looks_fast_only_while_waking_or_just_changed(self):
@@ -897,7 +897,7 @@ class SmSessionTests(unittest.TestCase):
         read, write = os.pipe()
         os.write(write, b'+a\n+b\n')
         looks = {'a': iter(['ready', 'ready', 'ready']), 'b': iter(['waking', 'ready', 'ready'])}
-        with patch.object(sm, 'view_state', lambda name: next(looks[name])):
+        with patch.object(sm, 'view_state', lambda name, every=None: next(looks[name])):
             stream = sm.watch_states(read, interval=.01, heartbeat=99, steady=.01, settle=0)
             first = [next(stream) for _ in range(2)]
             self.assertEqual(sorted((r['name'], r['state']) for r in first), [('a', 'ready'), ('b', 'waking')])
@@ -905,6 +905,30 @@ class SmSessionTests(unittest.TestCase):
             os.write(write, b'-a\n-b\n'); os.close(write)
             self.assertEqual(list(stream), [])
         os.close(read)
+
+    def test_state_watch_shares_even_an_empty_registry_and_refreshes_it_next_poll(self):
+        started = time.time()
+        for name in ('a', 'b'):
+            sm.write(sm.entry_path(name), dict(name=name, kind='codex', hold=str(self.temp / name), started=started))
+        read, write = os.pipe()
+        with os.fdopen(read, 'rb') as requests, os.fdopen(write, 'wb', buffering=0) as commands, \
+             patch.object(sm, 'holder_alive', return_value=True), \
+             patch.object(peer_core, 'sessions', wraps=peer_core.sessions) as scans:
+            # A heartbeat on each poll lets us observe stale state too, without waiting for a transition.
+            stream = sm.watch_states(requests.fileno(), heartbeat=0)
+            commands.write(b'+a\n+b\n')
+            self.assertEqual([(r['name'], r['state']) for r in (next(stream), next(stream))],
+                             [('a', 'waking'), ('b', 'waking')])
+            self.assertEqual(scans.call_count, 1)
+
+            peer_core.write(peer_core.path('sessions', 'codex:new'),
+                            dict(id='codex:new', kind='codex', session='new', hold=str(self.temp / 'a'),
+                                 state='idle', process=peer_core.process(os.getpid()), observed=time.time()))
+            commands.write(b'+a\n')  # wake the select without changing the subscription set
+            self.assertEqual([(r['name'], r['state']) for r in (next(stream), next(stream))],
+                             [('a', 'ready'), ('b', 'waking')])
+            self.assertEqual(sm.load('a')['session'], 'new')
+            self.assertEqual(scans.call_count, 2)
 
     def test_old_saved_screen_is_safe_for_both_screen_and_attach(self):
         entry = dict(name='old', hold=str(self.temp / 'old.sock'))
