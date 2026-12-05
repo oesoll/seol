@@ -422,8 +422,24 @@ def pane_home(ref):
 
 def layout_command(verb, rest, as_json):
     ws_flag = None
-    if '--ws' in rest:
-        i = rest.index('--ws'); ws_flag = rest[i + 1]; rest = rest[:i] + rest[i + 2:]
+    split_at = rest.index('--') if '--' in rest else len(rest)
+    head, tail = rest[:split_at], rest[split_at:]
+    cleaned = []
+    i = 0
+    while i < len(head):
+        arg = head[i]
+        if arg == '--ws':
+            if i + 1 >= len(head):
+                raise ValueError('missing value for --ws')
+            ws_flag = head[i + 1]
+            i += 2
+        elif arg.startswith('--ws='):
+            ws_flag = arg.split('=', 1)[1]
+            i += 1
+        else:
+            cleaned.append(arg)
+            i += 1
+    rest = cleaned + tail
     if verb == 'ws':
         sub = rest[0] if rest else 'ls'
         no_app = '--no-app' in rest  # the Mac app's own call: it updates the sidebar itself
@@ -625,6 +641,8 @@ def layout_command(verb, rest, as_json):
             tab_ref, preset = preset, tab_ref  # sm arrange grid workers
         value = dict(tab=lay.arrange(name, tab_ref, preset, a.main, a.size))
     elif verb == 'bind':
+        if len(rest) < 2:
+            raise ValueError('usage: sm bind PANE SESSION')
         value = dict(pane=lay.bind(name, rest[0], rest[1]))
     if value is None:
         value = dict(ok=True)
@@ -658,8 +676,10 @@ def layout_command(verb, rest, as_json):
 
 
 def main(argv):
-    as_json = '--json' in argv
-    argv = [a for a in argv if a != '--json']
+    head = argv[:argv.index('--')] if '--' in argv else argv
+    tail = argv[argv.index('--'):] if '--' in argv else []
+    as_json = '--json' in head
+    argv = [a for a in head if a != '--json'] + tail
     if not argv or argv[0] in ('-h', '--help', 'help'):
         print(HELP)
         return
@@ -720,6 +740,18 @@ def main(argv):
         name, host = split(rest[0])
         out = sm.keys(name, rest[1:]) if host == peer_core.host() else sm.remote(host, ['keys', name] + rest[1:])
         sys.stdout.buffer.write(out)
+    elif verb == 'input':
+        import base64
+        p = argparse.ArgumentParser(prog='sm input')
+        p.add_argument('target')
+        p.add_argument('--b64')
+        a = p.parse_args(rest)
+        name, host = split(a.target)
+        data = base64.b64decode(a.b64) if a.b64 is not None else sys.stdin.buffer.read()
+        if host == peer_core.host():
+            sm.input_bytes(name, data)
+        else:
+            sm.remote(host, ['input', name, '--b64', base64.b64encode(data).decode('ascii')])
     elif verb in ('attach', 'resume', 'stop', 'tail'):
         # resume NAME -- ARGS: engine options for the resumed conversation (e.g. -m MODEL), after `-ry ID`.
         extra = rest[rest.index('--') + 1:] if '--' in rest else []
@@ -734,7 +766,9 @@ def main(argv):
         if verb == 'attach':
             if local:
                 sm.attach(name, a.passive, screen=not a.no_screen)
+                return
             sm.remote(host, ['attach', name] + (['--passive'] if a.passive else []) + (['--no-screen'] if a.no_screen else []), tty=True)
+            return
         elif verb == 'tail':
             out = sm.tail(name, a.lines, a.raw) if local else sm.remote(host, ['tail', name, '--lines', str(a.lines)] + (['--raw'] if a.raw else []))
             sys.stdout.buffer.write(out)
@@ -825,6 +859,8 @@ def main(argv):
         sm.write(sm.entry_path(name), entry)
         print(json.dumps(dict(name=name, awake=bool(entry.get('awake'))), ensure_ascii=False))
     elif verb == 'wake':
+        if not rest:
+            raise ValueError('usage: sm wake NAME[@HOST]')
         name, host = split(rest[0])
         value = sm.wake(name) if host == peer_core.host() else json.loads(sm.remote(host, ['wake', name, '--json']))
         emit(value, as_json)
@@ -851,6 +887,8 @@ def main(argv):
                 print(json.dumps(row, ensure_ascii=False), flush=True)
         print(json.dumps(dict(name=name, state=sm.view_state(name), at=__import__('time').time()), ensure_ascii=False))
     elif verb == 'screen':
+        if not rest:
+            raise ValueError('usage: sm screen NAME[@HOST]')
         name, host = split(rest[0])
         data = sm.last_screen(name) if host == peer_core.host() else sm.remote(host, ['screen', name])
         sys.stdout.buffer.write(data)

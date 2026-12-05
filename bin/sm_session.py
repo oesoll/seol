@@ -773,8 +773,34 @@ def has_turn(path):
 
 
 def holder_status(entry):
-    out = subprocess.run([str(BIN / 'peer-hold'), 'status', '--sock', entry['hold']], capture_output=True, text=True, timeout=5)
-    return json.loads(out.stdout or '{}') if out.returncode == 0 else {}
+    sock_path = entry.get('hold')
+    if not sock_path or not Path(sock_path).exists():
+        return {}
+    try:
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(2)
+            sock.connect(sock_path)
+            sock.sendall(b'\x04\x00\x00\x00\x00')  # T_STATUS (hold/PROTOCOL.md)
+            hdr = b''
+            while len(hdr) < 5:
+                chunk = sock.recv(5 - len(hdr))
+                if not chunk:
+                    return {}
+                hdr += chunk
+            if hdr[0] != 12:  # T_STATUS_R
+                return {}
+            need = int.from_bytes(hdr[1:5], 'big')
+            if need <= 0 or need > 1048576:
+                return {}
+            buf = b''
+            while len(buf) < need:
+                chunk = sock.recv(need - len(buf))
+                if not chunk:
+                    return {}
+                buf += chunk
+            return json.loads(buf)
+    except (OSError, ValueError):
+        return {}
 
 
 def looked_at(entry):
@@ -1248,6 +1274,19 @@ def encode_keys(keys):
 
 
 KEY_GAP = .15  # seconds between the keys of one `sm keys`
+
+
+def input_bytes(name, data):
+    """Send raw bytes into NAME's terminal in a single T_INPUT frame (no KEY_GAP delay)."""
+    if not data:
+        return
+    entry = load(name)
+    if status(entry) != 'running':
+        raise ValueError(name + ' is not running (' + status(entry) + '); sm resume ' + name)
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(3)
+        sock.connect(entry['hold'])
+        sock.sendall(bytes([2]) + len(data).to_bytes(4, 'big') + data)
 
 
 def keys(name, keys, wait=.8, lines=20):
