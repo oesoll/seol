@@ -405,6 +405,28 @@ class SmSessionTests(unittest.TestCase):
         self.assertEqual(again['action'], 'resumed')
         self.assertIn('-ry sid-m --model o', self.tail())
 
+    def test_agy_resumes_its_registered_conversation_without_exposing_pull_only_harnesses(self):
+        for kind in ('pi', 'omp', 'opencode'):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, 'kind'):
+                sm.spawn('not-a-launch-choice', kind, str(self.work), timeout=.01)
+        started = sm.spawn('gravity', 'agy', str(self.work), args=['--sandbox'], timeout=.1)
+        entry = sm.load('gravity')
+        entry['session'] = 'conversation-id'
+        sm.write(sm.entry_path('gravity'), entry)
+        sm.stop('gravity')
+        resumed = sm.resume('gravity', timeout=.1)
+        self.assertEqual((resumed['hold'], resumed['action']), (started['hold'], 'resumed'))
+        self.assertIn('agent agy --conversation conversation-id --sandbox', self.tail('gravity'))
+
+    def test_ready_spawn_persists_the_id_even_if_registration_lands_between_reads(self):
+        entry = dict(name='race', kind='agy', hold=str(self.temp / 'holder.sock'), started=time.time(), session=None)
+        raw = dict(id='agy:late', kind='agy', name='race', session='late', state='idle', hold=entry['hold'],
+                   process=peer_core.process(os.getpid()), observed=time.time())
+        peer_core.write(peer_core.path('sessions', raw['id']), raw)
+        with patch.object(peer_core, 'sessions', side_effect=[[], [raw], [raw]]), patch.object(sm, 'status', return_value='running'):
+            self.assertEqual(sm.wait_registered(entry, 2)['session'], 'late')
+        self.assertEqual(sm.load('race')['session'], 'late')
+
     def test_fresh_starts_a_new_engine_session(self):
         self.spawn(args=['--model', 'm'])
         entry = sm.load('lane'); entry['session'] = 'sid-3'; sm.write(sm.entry_path('lane'), entry)

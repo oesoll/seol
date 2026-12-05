@@ -19,9 +19,9 @@ import os  # noqa: E402
 
 HELP = '''sm — sessions: where agents live and whether they are alive (tmux's job, without tmux)
 
-  sm spawn NAME --kind claude|codex|omo|shell [--cwd DIR] [--host HOST] [--pane UUID | --visible]
+  sm spawn NAME --kind claude|codex|omo|agy|shell [--cwd DIR] [--host HOST] [--pane UUID | --visible]
            [--env K=V]... [--fresh] [--worker] [-- engine args]
-        Start NAME through claude/codex (or the wrappers launch.json names) under its own peer-hold. The name is
+        Start NAME under its own peer-hold. The name is
         the session: running → returns it (no second copy); ended or died → resumes its conversation.
         --fresh starts a new engine session under an ended name. --pane binds an sm panel. --worker: a team
         lead's worker, started without its harness's lead-only features (Claude: the advisor).
@@ -535,7 +535,7 @@ def layout_command(verb, rest, as_json):
         if sub == 'new':
             p = argparse.ArgumentParser(prog='sm tab new'); p.add_argument('--name'); p.add_argument('--after')
             p.add_argument('--ws', metavar='WS[@HOST]', help=WS_HELP)
-            p.add_argument('--spawn'); p.add_argument('--kind', default='claude'); p.add_argument('--attach'); p.add_argument('--cwd')
+            p.add_argument('--spawn'); p.add_argument('--kind', choices=sm.SPAWN_KINDS, default='claude'); p.add_argument('--attach'); p.add_argument('--cwd')
             p.add_argument('--env', action='append', default=[])  # as sm spawn --env K=V, for the agent it spawns
             p.add_argument('--worker', action='store_true', help=WORKER_HELP)
             p.add_argument('--focus', action='store_true', help="also bring the tab to the user's screen (default: leave the user's view as it is)")
@@ -576,7 +576,7 @@ def layout_command(verb, rest, as_json):
         p.add_argument('--ws', metavar='WS[@HOST]', help=WS_HELP)
         for d in ('right', 'down', 'left', 'up'):
             p.add_argument('--' + d, dest='where', action='store_const', const=d)
-        p.add_argument('--size', type=float, default=0.5); p.add_argument('--spawn'); p.add_argument('--kind', default='claude')
+        p.add_argument('--size', type=float, default=0.5); p.add_argument('--spawn'); p.add_argument('--kind', choices=sm.SPAWN_KINDS, default='claude')
         p.add_argument('--env', action='append', default=[])  # as sm spawn --env K=V, for the agent it spawns
         p.add_argument('--worker', action='store_true', help=WORKER_HELP)
         p.add_argument('--attach'); p.add_argument('--shell', action='store_true'); p.add_argument('--cwd')
@@ -586,8 +586,6 @@ def layout_command(verb, rest, as_json):
         session = a.spawn or a.attach
         if a.attach:
             require_session_here(a.attach, name)
-        if a.spawn and a.kind not in ('claude', 'codex', 'omo', 'shell'):
-            raise ValueError('--kind is claude, codex, omo or shell')
         if a.target and a.tab:
             raise ValueError('sm split: give a PANE or --tab TAB, not both')
         shell = (a.shell or not session) and a.kind != 'shell'
@@ -690,7 +688,7 @@ def main(argv):
         extra = rest[rest.index('--') + 1:] if '--' in rest else []
         prefix = rest[:rest.index('--')] if '--' in rest else rest
         p = argparse.ArgumentParser(prog='sm spawn')
-        p.add_argument('name'); p.add_argument('--kind', required=True, choices=('claude', 'codex', 'omo', 'shell'))
+        p.add_argument('name'); p.add_argument('--kind', required=True, choices=sm.SPAWN_KINDS)
         p.add_argument('--cwd', default='.'); p.add_argument('--host'); p.add_argument('--pane')
         p.add_argument('--visible', action='store_true'); p.add_argument('--env', action='append', default=[])
         p.add_argument('--fresh', action='store_true'); p.add_argument('--parent'); p.add_argument('--timeout', type=float, default=30)

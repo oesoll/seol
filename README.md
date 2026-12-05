@@ -47,6 +47,11 @@ sm stop review                                   # ends it on purpose; sm resume
 
 `sm --help` and `peer -h` list the rest. The agent skills `seol` and `peer` teach your agents the same.
 
+`sm spawn --kind` offers Claude Code, Codex, OmO (`omo`), Antigravity CLI (`agy`), and a plain `shell`.
+OmO uses its peer extension; managed Antigravity uses one ACP conversation with a text interface,
+not the stock fullscreen TUI. Both can receive `peer say` while idle and resume by name.
+Pi, OMP, and OpenCode can [message independently](peer/STANDALONE.md) without adding launch choices.
+
 ## Repositories
 
 peer, sm and Fine are developed in their own repositories and pinned here at versions that work together. The session layer lives here.

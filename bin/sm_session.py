@@ -28,6 +28,8 @@ BIN = Path(__file__).resolve().parent
 sys.path.insert(0, str(BIN))
 import peer_core  # noqa: E402  (names and engine session rows live in peer's registry)
 
+SPAWN_KINDS = peer_core.SPAWN_KINDS + ('shell',)
+
 
 def state_dir():
     return Path(os.environ.get('SM_STATE', str(Path.home() / '.smux/state/sm')))
@@ -153,7 +155,7 @@ def raw_peer_row(entry, every=None):
     session without a row at its known path read all of them again: 40 such of 494 made one `sm ls` take 0.8 s of
     CPU, and Fine ran it every 1.4 s (12/01 sm feedback)."""
     sid = entry.get('session')
-    if sid and entry.get('kind') in ('claude', 'codex', 'omo'):
+    if sid and entry.get('kind') in peer_core.SPAWN_KINDS:
         # The row of this conversation sits at a known path: read that one file. Scanning every row (691 on the Mac,
         # 11/16) on each look of every pane's state watcher was most of what those watchers cost.
         try:
@@ -343,12 +345,13 @@ def start_holder(entry, command):
     # A caller's own PATH (Fine passes --env PATH=…) went in last and replaced the merged one, so a Fine tab had no
     # ~/bin and no `fine` CLI (11/18 sm feedback). It joins the user's PATH like every other.
     env = [('PATH=' + merged_path(e[5:])) if e.startswith('PATH=') else e for e in entry.get('env', [])]
+    started = time.time()  # An engine can register before peer-hold's start command returns.
     result = subprocess.run(scope_prefix(sock) + [str(BIN / 'peer-hold'), 'start', '--sock', str(sock), '--cwd', entry['cwd']]
                             + [a for e in env for a in ('--env', e)] + ['--'] + command,
                             capture_output=True, text=True, timeout=15, env=env_vars)
     if result.returncode:
         raise ValueError(result.stderr.strip() or 'peer-hold did not start')
-    entry['started'] = time.time()
+    entry['started'] = started
     write(entry_path(entry['name']), entry)
     return json.loads(result.stdout)
 
@@ -372,7 +375,9 @@ def wait_registered(entry, timeout):
     while time.monotonic() < end:
         learn_session(entry)
         row = peer_row(entry)
-        if row and row['state'] in ('idle', 'working', 'blocked', 'error'):
+        # Registration can land between learn_session and peer_row. Wait one observation
+        # rather than advertise ready with a null, unresumable engine session ID.
+        if entry.get('session') and row and row['state'] in ('idle', 'working', 'blocked', 'error'):
             return row
         if status(entry) == 'ended':
             raise ValueError(startup_failure(entry['name']))
@@ -431,8 +436,8 @@ def spawn(name, kind, cwd, pane=None, visible=False, env=(), args=(), parent=Non
           worker=False):
     peer_core.valid_name(name)
     args = unattended(kind, args, ask)
-    if kind not in ('claude', 'codex', 'omo', 'shell'):
-        raise ValueError('kind is claude, codex, omo or shell')
+    if kind not in SPAWN_KINDS:
+        raise ValueError('kind must be one of: ' + ', '.join(SPAWN_KINDS))
     with name_lock(name):
         entry = read(entry_path(name))
         if entry and not fresh:
@@ -510,15 +515,21 @@ def _resume(entry, timeout=30, args=()):
     if entry['kind'] == 'shell':
         start_holder(entry, launcher('shell', entry.get('args', [])))  # a shell has no history to resume: start it again
         return result(entry, 'resumed')
-    if not any(a in RESUME_FLAGS for a in args) and not resumable(entry):
+    explicit_resume = any(a in RESUME_FLAGS for a in args) or (entry['kind'] == 'agy' and
+                      any(a == '--conversation' or a.startswith('--conversation=') for a in args))
+    if not explicit_resume and not resumable(entry):
         # The id sm learned first can be an empty conversation: a Codex opens one at start and the real one later
         # (after a login), so a resume found "no conversation" and started over while the work sat in the other
         # (11/25 fishing-codex-4). The conversations this holder ran are all in peer under its socket.
         found = conversation_under_hold(entry)
         if found:
             entry['session'] = found
-    if any(a in RESUME_FLAGS for a in args):  # the caller named the conversation: `sm spawn NAME -- -ry ID` on an ended name
+    if entry['kind'] == 'agy' and '--sandbox' in entry.get('args', ()) and '--sandbox' not in args:
+        args = [*args, '--sandbox']  # A resume must not relax the original ACP child's sandbox.
+    if explicit_resume:  # the caller named the conversation: `sm spawn NAME -- -ry ID` on an ended name
         command, action = launcher(entry['kind'], resume_args(args)), 'resumed'
+    elif entry['kind'] == 'agy' and resumable(entry):
+        command, action = launcher('agy', ['--conversation', entry['session']] + resume_args(args)), 'resumed'
     elif resumable(entry) and entry['kind'] == 'omo':
         # --session-id continues that session (and would create it, never fail, if its file were gone).
         command, action = launcher('omo', unattended('omo', ['--session-id', entry['session']] + resume_args(args))), 'resumed'
