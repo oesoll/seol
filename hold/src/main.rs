@@ -278,6 +278,22 @@ fn feed_input(master: RawFd, input: &mut VecDeque<u8>) {
     }
 }
 
+fn flush_out(stream: &mut UnixStream, out: &mut VecDeque<u8>) -> bool {
+    while !out.is_empty() {
+        let (a, _) = out.as_slices();
+        match stream.write(a) {
+            Ok(0) => return true,
+            Ok(n) => {
+                out.drain(..n);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 fn drain_fd(fd: RawFd) {
     let mut b = [0u8; 64];
     while unsafe { libc::read(fd, b.as_mut_ptr() as *mut _, b.len()) } > 0 {}
@@ -526,14 +542,15 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
             let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut _, buf.len()) };
             if n > 0 {
                 let data = &buf[..n as usize];
+                for c in clients.iter_mut().filter(|c| c.attached) {
+                    c.out.extend(frame(T_OUTPUT, data));
+                    let _ = flush_out(&mut c.stream, &mut c.out);
+                }
                 screen.feed(data);
                 ring.extend(data);
                 if ring.len() > o.ring {
                     let extra = ring.len() - o.ring;
                     ring.drain(..extra);
-                }
-                for c in clients.iter_mut().filter(|c| c.attached) {
-                    c.out.extend(frame(T_OUTPUT, data));
                 }
             } else if n == 0 || io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock {
                 // Slave side closed (child gone). Wait for waitpid to report the code.
@@ -632,13 +649,7 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
                 }
             }
             if !c.out.is_empty() {
-                let (a, _) = c.out.as_slices();
-                match c.stream.write(a) {
-                    Ok(n) => { c.out.drain(..n); }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(_) => dead[i] = true,
-                }
-                if c.out.len() > MAX_CLIENT_BACKLOG {
+                if !flush_out(&mut c.stream, &mut c.out) || c.out.len() > MAX_CLIENT_BACKLOG {
                     dead[i] = true;
                 }
             }
@@ -915,6 +926,14 @@ fn full_screen_text(sock: &Path) -> Option<Vec<String>> {
 fn tail(rest: &[String]) {
     let o = parse(rest);
     let sock = o.sock.clone().unwrap_or_else(|| usage());
+    if !o.raw {
+        if let Some(alt_lines) = full_screen_text(&sock) {
+            let lines: Vec<String> = alt_lines.into_iter().filter(|l| !l.is_empty()).collect();
+            let start = lines.len().saturating_sub(o.lines);
+            for l in &lines[start..] { println!("{l}") }
+            return;
+        }
+    }
     let mut stream = connect(&sock);
     stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
     stream.write_all(&frame(T_TAIL, &[])).unwrap_or_else(|_| die("holder closed the connection"));
@@ -930,8 +949,7 @@ fn tail(rest: &[String]) {
                 if o.raw {
                     raw_write_all(1, &p);
                 } else {
-                    let lines: Vec<String> = full_screen_text(&sock)
-                        .unwrap_or_else(|| plain_lines(&p))
+                    let lines: Vec<String> = plain_lines(&p)
                         .into_iter().filter(|l| !l.is_empty()).collect();
                     let start = lines.len().saturating_sub(o.lines);
                     for l in &lines[start..] { println!("{l}") }

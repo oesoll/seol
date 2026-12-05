@@ -60,12 +60,12 @@ impl Screen {
         let screen = self.terminal.screen();
         let (rows, cols) = screen.size();
         let mut scratch = vt100::Parser::new(rows, cols, 0);
-        *scratch.screen_mut() = screen.clone();
-        // Restore the normal buffer too: leaving an alternate-screen program
-        // after reconnect must reveal the shell that was underneath it.
-        scratch.process(b"\x1b[?47l");
         let mut out = b"\x18\x1b[?2026h\x1b[?1049l\x1b[?47l\x1b[?6l\x1b[r\x1b[?7h\x1b[4l".to_vec();
         if screen.alternate_screen() {
+            *scratch.screen_mut() = screen.clone();
+            // Restore the normal buffer too: leaving an alternate-screen program
+            // after reconnect must reveal the shell that was underneath it.
+            scratch.process(b"\x1b[?47l");
             out.extend(scratch.screen().state_formatted().bytes());
             restore_position(
                 &mut out,
