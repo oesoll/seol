@@ -417,6 +417,11 @@ def unattended(kind, args, ask=False):
         if ask or any(a.startswith('--permission') for a in args):
             return args
         return ['--permission-preset', 'full-access'] + args
+    if kind == 'agy':
+        # agy's managed client cancels every permission request unless told to approve (peer_agy.py).
+        if ask or '--dangerously-skip-permissions' in args:
+            return args
+        return ['--dangerously-skip-permissions'] + args
     # -ry already skips the prompts, and Codex refuses -y with it on a remote resume ("Permission overrides are not
     # supported"): `sm split --spawn be -- -ry ID` ended at once (11/07 sm feedback).
     if ask or kind not in ('claude', 'codex') or any(a in ('-y', '-ry', '-yr', '--dangerously-skip-permissions') for a in args):
@@ -505,6 +510,21 @@ def resume_args(args):
     return [a for a in args if a not in ('-y', '--dangerously-skip-permissions')]
 
 
+AGY_KEPT = ('--sandbox', '--dangerously-skip-permissions')
+
+
+def agy_resume_args(entry, args):
+    """What a resumed agy keeps of its first start. A load starts the ACP child over: permissions are cancelled again
+    and the model falls back to the agent's default (not the one asked for), so both are passed again (12/06). The
+    first message stays behind; it was already sent. A --model the caller gives now replaces the old one."""
+    old = list(entry.get('args', ()))
+    kept = [a for a in old if a in AGY_KEPT and a not in args]
+    for i, a in enumerate(old[:-1]):
+        if a in ('--model', '-m') and not any(b in ('--model', '-m') for b in args):
+            kept += [a, old[i + 1]]
+    return kept + list(args)
+
+
 def _resume(entry, timeout=30, args=()):
     entry.pop('slept', None)  # awake again (start_holder writes the entry)
     learn_session(entry)
@@ -524,12 +544,10 @@ def _resume(entry, timeout=30, args=()):
         found = conversation_under_hold(entry)
         if found:
             entry['session'] = found
-    if entry['kind'] == 'agy' and '--sandbox' in entry.get('args', ()) and '--sandbox' not in args:
-        args = [*args, '--sandbox']  # A resume must not relax the original ACP child's sandbox.
     if explicit_resume:  # the caller named the conversation: `sm spawn NAME -- -ry ID` on an ended name
         command, action = launcher(entry['kind'], resume_args(args)), 'resumed'
     elif entry['kind'] == 'agy' and resumable(entry):
-        command, action = launcher('agy', ['--conversation', entry['session']] + resume_args(args)), 'resumed'
+        command, action = launcher('agy', ['--conversation', entry['session']] + agy_resume_args(entry, [a for a in args if a != '-y'])), 'resumed'
     elif resumable(entry) and entry['kind'] == 'omo':
         # --session-id continues that session (and would create it, never fail, if its file were gone).
         command, action = launcher('omo', unattended('omo', ['--session-id', entry['session']] + resume_args(args))), 'resumed'

@@ -416,7 +416,35 @@ class SmSessionTests(unittest.TestCase):
         sm.stop('gravity')
         resumed = sm.resume('gravity', timeout=.1)
         self.assertEqual((resumed['hold'], resumed['action']), (started['hold'], 'resumed'))
-        self.assertIn('agent agy --conversation conversation-id --sandbox', self.tail('gravity'))
+        self.assertIn('agent agy --conversation conversation-id --dangerously-skip-permissions --sandbox', self.tail('gravity'))
+
+    def test_agy_gets_permission_skip_unless_asked_and_keeps_it_and_its_model_over_a_resume(self):
+        self.assertEqual(sm.unattended('agy', ['--model', 'm']), ['--dangerously-skip-permissions', '--model', 'm'])
+        self.assertEqual(sm.unattended('agy', ['--model', 'm'], ask=True), ['--model', 'm'])
+        self.assertEqual(sm.unattended('agy', ['--dangerously-skip-permissions']), ['--dangerously-skip-permissions'])
+        sm.spawn('front', 'agy', str(self.work), args=['--model', 'gemini-4-carbon-high', 'first message'], timeout=.1)
+        entry = sm.load('front')
+        entry['session'] = 'conversation-id'
+        sm.write(sm.entry_path('front'), entry)
+        sm.stop('front')
+        sm.resume('front', timeout=.1)
+        # permissions and model come back; the first message is not sent again
+        self.assertIn('agent agy --conversation conversation-id --dangerously-skip-permissions --model gemini-4-carbon-high',
+                      self.tail('front'))
+        self.assertNotIn('first message', self.tail('front').splitlines()[-1])
+        sm.stop('front')
+        sm.resume('front', timeout=.1, args=['--model', 'gemini-4-neon-low'])  # a new model replaces the old
+        last = self.tail('front').splitlines()[-1]
+        self.assertIn('--model gemini-4-neon-low', last)
+        self.assertNotIn('carbon', last)
+        # --ask keeps the prompts, across the resume too
+        sm.spawn('careful', 'agy', str(self.work), args=['--model', 'm'], ask=True, timeout=.1)
+        entry = sm.load('careful')
+        entry['session'] = 'conversation-id'
+        sm.write(sm.entry_path('careful'), entry)
+        sm.stop('careful')
+        sm.resume('careful', timeout=.1)
+        self.assertNotIn('--dangerously-skip-permissions', self.tail('careful').splitlines()[-1])
 
     def test_ready_spawn_persists_the_id_even_if_registration_lands_between_reads(self):
         entry = dict(name='race', kind='agy', hold=str(self.temp / 'holder.sock'), started=time.time(), session=None)
