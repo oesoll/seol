@@ -82,12 +82,25 @@ if [ $mac = 0 ]; then
         && attention=$app
 fi
 python3 "$here/hooks/install-attention-hooks.py" --host "$attention"
+# Skills. A skill that is a link is the user's own (kept elsewhere and linked in), and a name listed in
+# ~/.config/seol/skip-skills (one per line) is one they do not want: both are left alone. Replacing a link with this
+# release's copy silently undid a setup that keeps its skills in one shared folder (12/06).
+skip_skills="${XDG_CONFIG_HOME:-$HOME/.config}/seol/skip-skills"
 for skills in "$HOME/.claude/skills" "$HOME/.codex/skills"; do
     [ -d "$(dirname "$skills")" ] || continue
     mkdir -p "$skills"
     for skill in "$here/peer/skills/peer" "$here"/skills/*/; do
         skill=${skill%/}
-        rm -rf "$skills/$(basename "$skill")"
+        name=$(basename "$skill")
+        if [ -L "$skills/$name" ]; then
+            echo "  skill $name: $skills/$name is a link, left as it is"
+            continue
+        fi
+        if [ -f "$skip_skills" ] && grep -qxF "$name" "$skip_skills"; then
+            echo "  skill $name: skipped ($skip_skills)"
+            continue
+        fi
+        rm -rf "$skills/$name"
         cp -R "$skill" "$skills/"
     done
 done
