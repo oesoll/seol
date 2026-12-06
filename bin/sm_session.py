@@ -438,12 +438,15 @@ WORKER_ENV = {'claude': (ADVISOR_OFF,)}
 
 
 def spawn(name, kind, cwd, pane=None, visible=False, env=(), args=(), parent=None, fresh=False, timeout=30, ask=False,
-          worker=False):
+          worker=False, *, create_only=False):
     peer_core.valid_name(name)
     args = unattended(kind, args, ask)
     if kind not in SPAWN_KINDS:
         raise ValueError('kind must be one of: ' + ', '.join(SPAWN_KINDS))
     with name_lock(name):
+        if create_only and (fresh or entry_path(name).exists() or
+                            name in peer_core.read(peer_core.root() / 'names.json')):
+            raise ValueError(name + ': create-only requires an unused session name (no reuse or resume)')
         entry = read(entry_path(name))
         if entry and not fresh:
             if entry['host'] != peer_core.host():

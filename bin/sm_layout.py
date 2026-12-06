@@ -36,12 +36,19 @@ def ws_path(name):
 
 
 @contextlib.contextmanager
-def editing(name, *, skip_unchanged=False):
-    """Lock, load, yield, bump version, save. Every change goes through here: one writer at a time."""
+def workspace_lock(name):
+    """Keep one lock inode across remove/recreate: waiters may still have the old inode open."""
     p = ws_path(name)
     p.parent.mkdir(parents=True, exist_ok=True)
     with open(str(p) + '.lock', 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        yield p
+
+
+@contextlib.contextmanager
+def editing(name, *, skip_unchanged=False):
+    """Lock, load, yield, bump version, save. Every edit goes through here: one writer at a time."""
+    with workspace_lock(name) as p:
         ws = sm.read(p)
         if not ws:
             raise ValueError('no workspace ' + name + '; sm ws new ' + name)
@@ -71,33 +78,27 @@ def new_id(prefix):
 
 def ws_new(name, cwd):
     sm.peer_core.valid_name(name)
-    p = ws_path(name)
-    if p.exists():
-        raise ValueError('workspace exists: ' + name)
     cwd = str(Path(cwd).expanduser().resolve())
     tab, pane = new_id('t'), new_id('p')
     ws = dict(schema=SCHEMA, workspace=name, host=sm.peer_core.host(), cwd=cwd, version=1, updated=time.time(),
               active_tab=tab, tabs=[dict(id=tab, name='main', focus=pane, zoom=None, root=dict(pane=pane))],
               panes={pane: dict(session=None, shell=True)})
-    sm.write(p, ws)
+    with workspace_lock(name) as p:
+        if p.exists():
+            raise ValueError('workspace exists: ' + name)
+        sm.write(p, ws)
     return ws
 
 
 def ws_rm(name):
     """Remove a workspace's layout. Its sessions keep running in the background (closing a view never ends
     an agent; sm stop does). Returns the sessions it showed."""
-    p = ws_path(name)
-    with open(str(p) + '.lock', 'w') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with workspace_lock(name) as p:
         ws = sm.read(p)
         if not ws:
             names = [w['workspace'] for w in ws_list()]
             raise ValueError('no workspace ' + name + hint(name, names) + '; workspaces: ' + ', '.join(names))
         p.unlink()
-    try:
-        Path(str(p) + '.lock').unlink()
-    except OSError:
-        pass
     return dict(workspace=name, sessions=sorted({i['session'] for i in ws['panes'].values() if i.get('session')}))
 
 
@@ -146,6 +147,30 @@ def untouched_shell(ws):
     pane = tab['root'].get('pane')
     info = ws['panes'].get(pane) or {}
     return (tab, pane) if pane and info.get('shell') and not info.get('session') else None
+
+
+def blank_tab(ws, tab_id):
+    # find_tab also accepts a title or index; neither is an identity.
+    tab = next((t for t in ws['tabs'] if t['id'] == tab_id), None)
+    if tab is None:
+        raise ValueError('no exact tab id ' + tab_id + ' in ' + ws['workspace'])
+    pane = tab['root'].get('pane')
+    if not pane or ws['panes'].get(pane) != dict(session=None, shell=True):
+        raise ValueError('tab ' + tab_id + ' is not a blank one-shell tab')
+    return tab, pane
+
+
+def tab_fill(ws_name, tab_id, expected_pane, title, layout, sessions):
+    with editing(ws_name) as ws:
+        tab, pane = blank_tab(ws, tab_id)
+        if pane != expected_pane:
+            raise ValueError('shell pane changed in tab ' + tab_id)
+        shown = {p.get('session') for p in ws['panes'].values()}
+        if len(set(sessions)) != len(sessions) or shown.intersection(sessions):
+            raise ValueError('duplicate or already shown session in tab fill')
+        order = [pane] + [new_id('p') for _ in sessions[1:]]
+        tab.update(name=nfc(title), root=layout_root(layout, order, 0.5), focus=pane, zoom=None)
+        ws['panes'].update({p: dict(session=s, shell=False) for p, s in zip(order, sessions)})
 
 
 def nfc(text):
@@ -510,29 +535,33 @@ def arrange(ws_name, tab_ref, preset, main=None, size=0.6):
             order.remove(main_pane)
             order.insert(0, main_pane)
 
-        def even(axis, panes):
-            if len(panes) == 1:
-                return dict(pane=panes[0])
-            return dict(dir=axis, children=[dict(pane=p, size=1 / len(panes)) for p in panes])
-
-        if len(order) == 1:
-            root = dict(pane=order[0])
-        elif kind == 'columns':
-            root = even('row', order)
-        elif kind == 'rows':
-            root = even('col', order)
-        elif kind == 'grid':
-            cols = math.ceil(math.sqrt(len(order)))
-            lines = [order[i:i + cols] for i in range(0, len(order), cols)]
-            root = dict(dir='col', children=[dict(even('row', line), size=1 / len(lines)) for line in lines]) \
-                if len(lines) > 1 else even('row', lines[0])
-        else:
-            axis, rest_axis = ('row', 'col') if kind == 'main-left' else ('col', 'row')
-            rest = even(rest_axis, order[1:])
-            root = dict(dir=axis, children=[dict(pane=order[0], size=size), dict(rest, size=1 - size)])
-        tab['root'] = normalize(root)
+        tab['root'] = layout_root(kind, order, size)
         tab['zoom'] = None
         return tab['name']
+
+
+def layout_root(kind, order, size):
+    def even(axis, panes):
+        if len(panes) == 1:
+            return dict(pane=panes[0])
+        return dict(dir=axis, children=[dict(pane=p, size=1 / len(panes)) for p in panes])
+
+    if len(order) == 1:
+        root = dict(pane=order[0])
+    elif kind == 'columns':
+        root = even('row', order)
+    elif kind == 'rows':
+        root = even('col', order)
+    elif kind == 'grid':
+        cols = math.ceil(math.sqrt(len(order)))
+        lines = [order[i:i + cols] for i in range(0, len(order), cols)]
+        root = dict(dir='col', children=[dict(even('row', line), size=1 / len(lines)) for line in lines]) \
+            if len(lines) > 1 else even('row', lines[0])
+    else:
+        axis, rest_axis = ('row', 'col') if kind == 'main-left' else ('col', 'row')
+        rest = even(rest_axis, order[1:])
+        root = dict(dir=axis, children=[dict(pane=order[0], size=size), dict(rest, size=1 - size)])
+    return normalize(root)
 
 
 # ---------- describing a workspace in one line ----------

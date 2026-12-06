@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -92,6 +93,30 @@ class SmSessionTests(unittest.TestCase):
         self.assertEqual(again['action'], 'already-running')
         self.assertEqual(again['hold'], first['hold'])
         self.assertIn('agent claude -y --model m', self.tail())
+
+    def test_create_only_name_race_and_retained_names(self):
+        gate = threading.Barrier(2)
+
+        def attempt(_):
+            gate.wait(timeout=5)
+            try:
+                return self.spawn(create_only=True)['action']
+            except ValueError as exc:
+                return str(exc)
+
+        with patch.object(sm, 'start_holder'), patch.object(sm, 'wait_registered', return_value=None):
+            with ThreadPoolExecutor(2) as pool:
+                outcomes = list(pool.map(attempt, range(2)))
+            self.assertEqual(outcomes.count('spawned'), 1)
+            self.assertIn('create-only', next(s for s in outcomes if s != 'spawned'))
+            original = sm.entry_path('lane').read_bytes()
+            with self.assertRaisesRegex(ValueError, 'create-only'):
+                self.spawn(create_only=True)  # an ended/dead name is not resumable by this caller
+            self.assertEqual(sm.entry_path('lane').read_bytes(), original)
+            peer_core.write(peer_core.root() / 'names.json', {'other': 'claude:old'})
+            with self.assertRaisesRegex(ValueError, 'create-only'):
+                self.spawn('other', create_only=True)
+            self.assertFalse(sm.entry_path('other').exists())
 
     def test_spawned_agents_skip_permission_prompts_unless_asked(self):
         # Nobody sits at a spawned agent's screen: Claude and Codex start with -y unless --ask.

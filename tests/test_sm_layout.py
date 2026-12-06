@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """sm layout: tmux-like splits, sizes, focus and tabs kept as workspace data."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 # The installed layout (session layer, peer and peer-hold in one folder): tests/run.sh assembles it in SEOL_BIN.
@@ -53,6 +56,54 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(sizes(root), [.35, .35, .3])
         self.assertEqual(self.tab()['focus'], self.first, 'a split must not take the focus the user is typing into')
         self.assertEqual(lay.load('flat')['panes'][right]['session'], 'flat-qa')
+
+    def test_two_fillers_of_one_checked_shell_have_one_winner(self):
+        target = lay.tab_new('flat', 'blank')
+        gate = threading.Barrier(2)
+        before = lay.load('flat')
+
+        def fill(name):
+            _, pane = lay.blank_tab(lay.load('flat'), target['id'])
+            gate.wait(timeout=5)
+            try:
+                lay.tab_fill('flat', target['id'], pane, name, 'rows', [name])
+                return name
+            except ValueError:
+                return None
+
+        with ThreadPoolExecutor(2) as pool:
+            wins = [n for n in pool.map(fill, ['one', 'two']) if n]
+        self.assertEqual(len(wins), 1)
+        after = lay.load('flat')
+        self.assertEqual(after['version'], before['version'] + 1)
+        self.assertEqual(after['tabs'][0], before['tabs'][0])
+        self.assertEqual(after['active_tab'], before['active_tab'])
+        self.assertEqual(after['panes'][target['focus']]['session'], wins[0])
+
+    def test_fill_rejects_titles_indices_stale_and_nonblank_targets_without_editing(self):
+        t = lay.tab_new('flat', 'blank')
+        for ref, pane in [('blank', t['focus']), ('1', t['focus']), ('missing', t['focus']),
+                          (t['id'], 'replaced'), (self.tab()['id'], self.first)]:
+            before = lay.load('flat')
+            with self.subTest(ref=ref), self.assertRaises(ValueError):
+                lay.tab_fill('flat', ref, pane, 'team', 'grid', ['lead'])
+            self.assertEqual(lay.load('flat'), before)
+        lay.split('flat', t['focus'], 'down', .5, shell=True)
+        before = lay.load('flat')
+        with self.assertRaises(ValueError):
+            lay.tab_fill('flat', t['id'], t['focus'], 'team', 'rows', ['lead'])
+        self.assertEqual(lay.load('flat'), before)
+
+    def test_waiter_serializes_with_writers_after_workspace_recreation(self):
+        lock = Path(str(lay.ws_path('flat')) + '.lock')
+        with lock.open() as waiter:
+            lay.ws_rm('flat')
+            fresh = lay.ws_new('flat', self.temp / 'proj')
+            with lay.workspace_lock('flat'), self.assertRaises(BlockingIOError):
+                fcntl.flock(waiter, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(ValueError):
+                lay.tab_fill('flat', self.ws['tabs'][0]['id'], self.first, 'lost', 'rows', ['old'])
+            self.assertEqual(lay.load('flat'), fresh)
 
     def test_resize_width_and_height(self):
         lay.split('flat', 'flat-main', 'right', .5, 'flat-qa')

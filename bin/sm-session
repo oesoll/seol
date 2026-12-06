@@ -20,7 +20,7 @@ import os  # noqa: E402
 HELP = '''sm — sessions: where agents live and whether they are alive (tmux's job, without tmux)
 
   sm spawn NAME --kind claude|codex|omo|agy|shell [--cwd DIR] [--host HOST] [--pane UUID | --visible]
-           [--env K=V]... [--fresh] [--worker] [-- engine args]
+           [--env K=V]... [--fresh | --create-only] [--worker] [-- engine args]
         Start NAME under its own peer-hold. The name is
         the session: running → returns it (no second copy); ended or died → resumes its conversation.
         --fresh starts a new engine session under an ended name. --pane binds an sm panel. --worker: a team
@@ -73,6 +73,8 @@ Layout (tmux's windows and panes, as data on the machine where the workspace run
   sm watch [--ws WS]        one JSON line per layout change (for apps; one ssh per remote workspace)
   sm tab new [--name N] [--spawn NAME --kind K [--env K=V]... [--worker] [-- args] | --attach NAME] [--focus]   one step: tab + its agent
   sm tab select|close TAB | sm tab rename TAB NAME | sm tab ls
+  sm tab fill TAB_ID --ws WS --check | --expect-pane PANE --layout LAYOUT --name TITLE --attach NAME ...
+                            fill only an existing one-shell tab, in one edit (one --attach per session)
   sm tab move TAB INDEX|first|last|left|right | sm tab move TAB --before|--after TAB
   sm split [PANE | --tab TAB] [--right|--down|--left|--up] [--size 0.3] [--spawn NAME --kind K [--env K=V]... [--worker] [-- args] | --attach NAME | --shell] [--focus]
                             --tab: beside that tab's focused pane; a tab that does not exist yet is made
@@ -515,7 +517,9 @@ def layout_command(verb, rest, as_json):
         ws_flag = move_args.ws or ws_flag
     name, host = pick_workspace(ws_flag)
     if host != peer_core.host():
-        forward = [verb] + rest + ['--ws', name] + (['--json'] if as_json else [])
+        # --ws/--json belong to sm, not the remote engine's first-message argv.
+        cut = rest.index('--') if '--' in rest else len(rest)
+        forward = [verb] + rest[:cut] + ['--ws', name] + (['--json'] if as_json else []) + rest[cut:]
         if verb == 'watch':
             sm.stream(host, forward)  # never returns: one line per layout change, straight through ssh
         sys.stdout.buffer.write(sm.remote(host, forward)); return
@@ -556,6 +560,32 @@ def layout_command(verb, rest, as_json):
                     except ValueError:
                         lay.give_back(name, pane)  # it was the workspace's only, empty tab: keep it, as a shell again
                     raise
+        elif sub == 'fill':
+            p = argparse.ArgumentParser(prog='sm tab fill', allow_abbrev=False)
+            p.add_argument('tab_id')
+            mode = p.add_mutually_exclusive_group(required=True)
+            mode.add_argument('--check', action='store_true')
+            mode.add_argument('--expect-pane')
+            p.add_argument('--layout', choices=sorted(set(lay.PRESETS.values())))
+            p.add_argument('--name')
+            p.add_argument('--attach', action='append', default=[])
+            a = p.parse_args(args)
+            if not ws_flag or extra:
+                p.error('give --ws and no engine arguments')
+            if a.check:
+                if a.layout or a.name or a.attach:
+                    p.error('--check takes no placement options')
+                ws = lay.load(name)
+                _, pane = lay.blank_tab(ws, a.tab_id)
+                value = dict(tab=a.tab_id, pane=pane, host=host, cwd=ws['cwd'])
+            else:
+                if not (a.name and a.layout and a.attach):
+                    p.error('give --name, --layout and at least one --attach')
+                for session in a.attach:
+                    peer_core.valid_name(session)
+                    require_session_here(session, name)
+                lay.tab_fill(name, a.tab_id, a.expect_pane, a.name, a.layout, a.attach)
+                value = dict(tab=a.tab_id, attached=a.attach)
         elif sub in ('select', 'close') and len(args) == 1:
             (lay.tab_select if sub == 'select' else lay.tab_close)(name, args[0])
         elif sub == 'rename' and len(args) == 2:
@@ -691,7 +721,10 @@ def main(argv):
         p.add_argument('name'); p.add_argument('--kind', required=True, choices=sm.SPAWN_KINDS)
         p.add_argument('--cwd', default='.'); p.add_argument('--host'); p.add_argument('--pane')
         p.add_argument('--visible', action='store_true'); p.add_argument('--env', action='append', default=[])
-        p.add_argument('--fresh', action='store_true'); p.add_argument('--parent'); p.add_argument('--timeout', type=float, default=30)
+        mode = p.add_mutually_exclusive_group()
+        mode.add_argument('--fresh', action='store_true')
+        mode.add_argument('--create-only', action='store_true', help='refuse any existing name, even an ended session')
+        p.add_argument('--parent'); p.add_argument('--timeout', type=float, default=30)
         p.add_argument('--ask', action='store_true', help='keep permission/approval prompts (default: claude/codex skip them, -y)')
         p.add_argument('--worker', action='store_true', help=WORKER_HELP)
         a = p.parse_args(prefix)
@@ -704,11 +737,14 @@ def main(argv):
             forward = ['spawn', name, '--kind', a.kind, '--cwd', a.cwd, '--timeout', str(min(a.timeout, 40)), '--json']
             forward += (['--pane', a.pane] if a.pane else []) + (['--visible'] if a.visible else [])
             forward += [x for e in a.env for x in ('--env', e)] + (['--fresh'] if a.fresh else [])
+            if a.create_only:
+                forward.append('--create-only')
             forward += (['--parent', parent] if parent else []) + (['--ask'] if a.ask else []) + (['--worker'] if a.worker else [])
             forward += ['--'] + extra if extra else []
             value = json.loads(sm.remote(host, forward))
         else:
-            value = sm.spawn(name, a.kind, a.cwd, a.pane, a.visible, a.env, extra, parent, a.fresh, a.timeout, a.ask, a.worker)
+            value = sm.spawn(name, a.kind, a.cwd, a.pane, a.visible, a.env, extra, parent, a.fresh, a.timeout, a.ask, a.worker,
+                             create_only=a.create_only)
         emit(value, as_json)
     elif verb == 'feedback':
         # sm feedback "what got in the way" — one line to sm's owner, with the commands you ran just before.
