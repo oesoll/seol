@@ -198,6 +198,8 @@ def main():
             print('  building peer-hold on %s…' % a.host)
         result = run_remote(a.host, stage, plan)
 
+    for dest in result['done']:
+        print('  wrote  %s' % dest)
     for dest, why in result['skipped']:
         print('  ✗ %s: %s' % (dest, why))
     after = result['state']['files']
