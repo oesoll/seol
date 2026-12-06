@@ -56,4 +56,4 @@ git -C ~/.local/share/seol pull --recurse-submodules && sh ~/.local/share/seol/i
 
 It relinks and rebuilds; running agents are restarted into the new version by sm once they are idle.
 
-When one machine holds the working checkout, `scripts/install-to HOST` brings another machine to its commit over sm, without a push (`--dry-run` first; its header says what it leaves to install.sh).
+When one machine holds the working checkout, `scripts/install-to HOST` brings another machine to its commit over sm, without a push (`--dry-run` first; its header says what it leaves out).
