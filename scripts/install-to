@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Bring another machine's session layer, peer and peer-hold to this checkout's commit, over sm.
+
+  scripts/install-to HOST [--dry-run] [--force]
+
+For two machines where one holds the working checkout: a fix committed here reaches HOST without a push and
+without copying files by hand. A machine that only installs from GitHub updates with SETUP.md's "Updating" instead.
+
+What goes over: the files this commit has in bin/ and the pinned peer's bin/ (into ~/.smux/bin), hooks/ into
+HOST's install clone (~/.local/share/seol, where its hooks point), and peer-hold, rebuilt there with cargo when
+hold/ changed since the last time. Only committed content goes: uncommitted changes here stay here.
+
+A file is written only when its content differs. sm restarts an idle agent whose harness files are newer than the
+agent, so rewriting an unchanged file would restart them for nothing. A file on HOST whose content is not in this
+repository's history is someone's uncommitted work (12/06: a session-layer change in progress had been copied over
+by hand, and shipping the commit would have quietly undone it); it is left as it is and named, unless --force.
+
+Not done here, because they need HOST's own login shell or person: hook registration (peer install,
+install-attention-hooks.py), skills, services and apps. Run install.sh there for those; this says when a change
+touches them.
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PEER = ROOT / 'peer'
+BIN = '.smux/bin'
+HOOKS = '.local/share/seol/hooks'      # install.sh's clone on that machine (SEOL_HOME's default)
+STAMP = BIN + '/.peer-hold.tree'       # the hold/ tree peer-hold there was built from
+# A change to these may need new hook entries, which this does not write.
+HOOK_SETUP = {'peer_setup.py', 'install-attention-hooks.py', 'peer-hook', 'peer-agy-hook'}
+
+# Runs on HOST with that machine's python3; paths are relative to the home folder.
+REMOTE = r'''
+import hashlib, json, os, shutil, subprocess, sys
+here = os.path.dirname(os.path.abspath(__file__))
+os.chdir(os.path.expanduser('~'))
+plan = json.load(open(os.path.join(here, 'plan.json')))
+
+def blob(path):
+    try:
+        data = open(path, 'rb').read()
+    except FileNotFoundError:
+        return None
+    return hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest()
+
+def state():
+    files = {p: [blob(p), os.access(p, os.X_OK)] if os.path.isfile(p) else None for p in plan['paths']}
+    try:
+        stamp = open(plan['stamp']).read().strip()
+    except OSError:
+        stamp = None
+    return dict(files=files, dirs={d: os.path.isdir(d) for d in plan['dirs']}, stamp=stamp)
+
+def put(src, dest, executable):
+    tmp = os.path.join(os.path.dirname(dest), '.' + os.path.basename(dest) + '.seol-new')
+    shutil.copyfile(src, tmp)
+    os.chmod(tmp, 0o755 if executable else 0o644)
+    os.replace(tmp, dest)
+
+out = dict(done=[], skipped=[])
+if plan['mode'] == 'apply':
+    for item in plan['write']:
+        dest = item['dest']
+        if blob(dest) != item['expect']:
+            out['skipped'].append([dest, 'changed while this ran'])
+            continue
+        if item.get('src'):
+            put(os.path.join(here, item['src']), dest, item['exec'])
+        else:
+            os.chmod(dest, 0o755 if item['exec'] else 0o644)
+        out['done'].append(dest)
+    if plan.get('hold'):
+        src = os.path.join(here, 'hold')
+        cargo = shutil.which('cargo') or os.path.expanduser('~/.cargo/bin/cargo')
+        build = subprocess.run([cargo, 'build', '--release', '--quiet'], cwd=src, capture_output=True, text=True)
+        if build.returncode:
+            out['skipped'].append(['peer-hold', 'cargo build failed: ' + (build.stderr.strip().splitlines() or ['?'])[-1]])
+        else:
+            built = os.path.join(src, 'target/release/peer-hold')
+            dest = os.path.join(plan['bin'], 'peer-hold')
+            if blob(built) != blob(dest):
+                put(built, dest, True)
+                out['done'].append(dest)
+            with open(plan['stamp'], 'w') as f:
+                f.write(plan['hold'] + '\n')
+out['state'] = state()
+shutil.rmtree(here, ignore_errors=True)
+print(json.dumps(out))
+'''
+
+
+def git(repo, *args, data=False):
+    out = subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True)
+    return out.stdout if data else out.stdout.decode().strip()
+
+
+def tree(repo, commit, folder):
+    """{name: (blob, executable)} for the files directly in folder at commit."""
+    files = {}
+    for line in git(repo, 'ls-tree', commit, folder + '/').splitlines():
+        meta, path = line.split('\t', 1)
+        mode, kind, sha = meta.split()
+        if kind == 'blob' and mode in ('100644', '100755'):
+            files[os.path.basename(path)] = (sha, mode == '100755')
+    return files
+
+
+def known(repo, sha):
+    return subprocess.run(['git', '-C', str(repo), 'cat-file', '-e', sha + '^{blob}'],
+                          capture_output=True).returncode == 0
+
+
+def run_remote(host, stage, plan):
+    """Copy the stage folder to HOST, run its script there, return what it printed."""
+    (stage / 'plan.json').write_text(json.dumps(plan))
+    (stage / 'remote.py').write_text(REMOTE)
+    there = '.cache/seol-install-%d' % os.getpid()
+    subprocess.run(['sm', 'cp', str(stage), host + ':' + there], check=True, stdout=subprocess.DEVNULL)
+    out = subprocess.run(['sm', 'run', host, '--', 'sh', '-c', 'cd && exec python3 "$0"', there + '/remote.py'],
+                         capture_output=True, text=True)
+    if out.returncode:
+        sys.exit('install-to: the script on %s failed:\n%s%s' % (host, out.stdout, out.stderr))
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def main():
+    p = argparse.ArgumentParser(prog='install-to', description=__doc__.split('\n\n')[1])
+    p.add_argument('host')
+    p.add_argument('--dry-run', action='store_true', help='say what would change, change nothing')
+    p.add_argument('--force', action='store_true', help='also replace files whose content is not in this repository')
+    a = p.parse_args()
+
+    head = git(ROOT, 'rev-parse', 'HEAD')
+    pin = git(ROOT, 'rev-parse', 'HEAD:peer')
+    hold = git(ROOT, 'rev-parse', 'HEAD:hold')
+    # Destination → (repo, blob, executable). peer's bin/ goes in after seol's, as install.sh does.
+    want = {}
+    for repo, commit, folder, dest in ((ROOT, head, 'bin', BIN), (PEER, pin, 'bin', BIN), (ROOT, head, 'hooks', HOOKS)):
+        for name, (sha, executable) in tree(repo, commit, folder).items():
+            want[dest + '/' + name] = (repo, sha, executable)
+    local = git(ROOT, 'status', '--porcelain', '--', 'bin', 'hooks', 'hold', 'peer', data=True).decode().rstrip()
+    if local:
+        print('not shipped (uncommitted here):\n' + '\n'.join('  ' + l for l in local.splitlines()))
+
+    with tempfile.TemporaryDirectory(prefix='seol-install-') as tmp:
+        stage = Path(tmp) / 'stage'
+        stage.mkdir()
+        probe = dict(mode='probe', paths=sorted(want), dirs=[BIN, HOOKS], stamp=STAMP, bin=BIN)
+        there = run_remote(a.host, stage, probe)['state']
+        writes, kept, hook_setup = [], [], set()
+        for dest, (repo, sha, executable) in sorted(want.items()):
+            if dest.startswith(HOOKS) and not there['dirs'][HOOKS]:
+                continue
+            have = there['files'][dest]
+            if have and have[0] == sha:
+                if have[1] != executable:
+                    writes.append(dict(dest=dest, exec=executable, expect=sha, why='mode'))
+                continue
+            if have and not a.force and not (known(ROOT, have[0]) or known(PEER, have[0])):
+                kept.append(dest)
+                continue
+            writes.append(dict(dest=dest, exec=executable, expect=have[0] if have else None,
+                               why='update' if have else 'new', repo=repo, sha=sha))
+            if os.path.basename(dest) in HOOK_SETUP:
+                hook_setup.add(os.path.basename(dest))
+        build_hold = there['stamp'] != hold
+
+        print('%s → %s (seol %s, peer %s)' % (Path(ROOT).name, a.host, head[:7], pin[:7]))
+        for w in writes:
+            print('  %-6s %s' % (w['why'], w['dest']))
+        if build_hold:
+            print('  build  peer-hold (hold %s, was %s)' % (hold[:7], (there['stamp'] or 'unknown')[:7]))
+        for dest in kept:
+            print('  kept   %s: its content is not in this repository (uncommitted work there?); --force replaces it' % dest)
+        if not writes and not build_hold:
+            print('  up to date')
+        if a.dry_run or (not writes and not build_hold):
+            return 1 if kept else 0
+
+        for i, w in enumerate(writes):
+            if w['why'] != 'mode':
+                (stage / str(i)).write_bytes(git(w.pop('repo'), 'cat-file', 'blob', w.pop('sha'), data=True))
+                w['src'] = str(i)
+        plan = dict(probe, mode='apply', write=writes, hold=hold if build_hold else None)
+        if build_hold:
+            archive = subprocess.run(['git', '-C', str(ROOT), 'archive', '--format=tar', head, 'hold'],
+                                     check=True, capture_output=True).stdout
+            subprocess.run(['tar', '-x', '-C', str(stage)], input=archive, check=True)
+        if build_hold:
+            print('  building peer-hold on %s…' % a.host)
+        result = run_remote(a.host, stage, plan)
+
+    for dest, why in result['skipped']:
+        print('  ✗ %s: %s' % (dest, why))
+    after = result['state']['files']
+    wrong = [d for d, (_, sha, _) in want.items()
+             if d not in kept and not (d.startswith(HOOKS) and not there['dirs'][HOOKS])
+             and (after[d] or [None])[0] != sha]
+    if wrong:
+        print('✗ still different on %s: %s' % (a.host, ', '.join(wrong)))
+    else:
+        print('%s matches %s%s' % (a.host, head[:7], ' except what was kept' if kept else ''))
+    if hook_setup:
+        print('· changed %s: if hooks need new entries, run install.sh on %s from its own shell' %
+              (', '.join(sorted(hook_setup)), a.host))
+    return 1 if wrong or result['skipped'] or kept else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

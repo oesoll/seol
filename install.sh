@@ -30,8 +30,11 @@ git -C "$here" submodule update --init --quiet
 step "session layer and peer → $smux/bin"
 # Copied into one folder, not linked: the session layer and peer import each other from the folder they run in.
 mkdir -p "$smux/bin" "$HOME/.local/bin"
+# Only a changed file is rewritten: sm restarts an idle agent whose harness files are newer than it.
 for f in "$here"/bin/* "$here"/peer/bin/*; do
-    [ -f "$f" ] && install -m "$( [ -x "$f" ] && echo 0755 || echo 0644 )" "$f" "$smux/bin/$(basename "$f")"
+    [ -f "$f" ] || continue
+    to="$smux/bin/$(basename "$f")"; mode=$( [ -x "$f" ] && echo 0755 || echo 0644 )
+    if cmp -s "$f" "$to"; then chmod "$mode" "$to"; else install -m "$mode" "$f" "$to"; fi
 done
 # This machine's name in peer and sm. The sm app names the Mac it runs on "mac".
 config="${PEER_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/peer}"; mkdir -p "$config"
