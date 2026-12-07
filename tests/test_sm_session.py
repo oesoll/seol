@@ -908,6 +908,26 @@ class SmSessionTests(unittest.TestCase):
         self.assertIsNone(sm.workspace_of(sm.load('fine-1234')))
         self.assertEqual(sm.workspace_of(sm.load('lead')), 'proj')
 
+    def test_one_agent_sleeps_on_request_and_the_rest_stay_up(self):
+        now = time.time()
+        rows = {'trial': dict(state='idle', since=now - 60), 'other': dict(state='idle', since=now - 60),
+                'busy': dict(state='working', since=now)}
+        for name in rows:
+            self.spawn(name)
+            e = sm.load(name); e['session'] = 'sid-' + name; sm.write(sm.entry_path(name), e)
+        with patch.object(sm, 'peer_row', lambda e: rows.get(e['name'])), patch.object(sm, 'looked_at', lambda e: True):
+            self.assertEqual(sm.sleep_one('trial', dry_run=True)['sleep'], [dict(name='trial', action='would-sleep')])
+            self.assertEqual(sm.status(sm.load('trial')), 'running')
+            # idle a minute and on screen: sleeps all the same when asked
+            self.assertEqual(sm.sleep_one('trial')['sleep'], [dict(name='trial', action='slept')])
+            with self.assertRaisesRegex(ValueError, 'not put to sleep: busy is working'):
+                sm.sleep_one('busy')
+        self.assertEqual(sm.status(sm.load('trial')), 'ended')
+        self.assertTrue(sm.load('trial')['slept'])
+        self.assertEqual([sm.status(sm.load(n)) for n in ('other', 'busy')], ['running', 'running'])
+        self.assertEqual(sm.sleep_one('trial')['sleep'], [dict(name='trial', action='asleep')])
+        self.assertEqual(sm.wake('trial')['action'], 'resumed')
+
     def test_nothing_to_resume_means_no_sleep(self):
         self.spawn('empty')  # never registered: no engine session id
         self.age('empty')

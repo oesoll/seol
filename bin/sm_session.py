@@ -983,6 +983,30 @@ def sleep(after=SLEEP_AFTER, dry_run=False, unused=UNUSED_AFTER):
     return dict(sleep=done)
 
 
+def sleep_one(name, dry_run=False):
+    """Put one agent to sleep now; it wakes on use like any sleeper (a message, its pane, the notch). For a single
+    session (a wake test, an agent done for the day) without waiting for its whole workspace to go idle or touching
+    the others: `sm sleep` alone had no way to do that (12/07 sm feedback). Being asked is enough for an agent on
+    screen or idle a minute; one that is working, kept awake, has background work or nothing to resume is not put to
+    sleep, since ending it would be a stop."""
+    entry = load(name)
+    if status(entry) != 'running':
+        return dict(sleep=[dict(name=name, action='asleep' if entry.get('slept') else 'stopped')])
+    if entry.get('kind') == 'shell':
+        raise ValueError(name + ' is a shell; only agents sleep')
+    reason = why_awake(entry, peer_row(entry), time.time(), 0)
+    if reason and reason.endswith(' is on screen'):
+        reason = name + ' has background work' if background_work(entry) else None
+    if reason:
+        raise ValueError('not put to sleep: ' + reason)
+    if dry_run:
+        return dict(sleep=[dict(name=name, action='would-sleep')])
+    entry['slept'] = time.time()  # mark first: a viewer that sees the holder end must already know why
+    write(entry_path(name), entry)
+    _end(name)
+    return dict(sleep=[dict(name=name, action='slept')])
+
+
 # ---------- new versions: engines and harness ----------
 #
 # A new engine or harness version should reach every session without anyone restarting it, once it is idle. A session
