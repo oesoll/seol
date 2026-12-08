@@ -186,6 +186,12 @@ class SmSessionTests(unittest.TestCase):
         self.assertIn('agent claude -ry sid-1', self.tail())
         self.assertEqual(sm.load('lane')['hold'], entry['hold'])  # same socket: panels keep pointing at it
 
+    def test_a_codex_sm_starts_does_not_stop_at_the_update_picker(self):
+        self.launch.stop()  # the real launcher
+        with patch.dict(os.environ, SM_TEST_LAUNCHER=''):
+            self.assertEqual(sm.launcher('codex', ['-y'])[-3:], ['-c', 'check_for_update_on_startup=false', '-y'])
+            self.assertNotIn('check_for_update_on_startup=false', sm.launcher('claude', ['-y']))
+
     def test_restore_runs_once_per_boot_and_only_where_a_holder_was_killed(self):
         self.spawn()
         entry = sm.load('lane'); entry['session'] = 'sid-1'; sm.write(sm.entry_path('lane'), entry)

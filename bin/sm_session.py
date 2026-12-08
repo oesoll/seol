@@ -64,6 +64,12 @@ def name_lock(name):
         yield
 
 
+# A Codex that sm starts has nobody at its screen for Codex's "Update available" picker, and the picker held a new agent
+# before it registered with peer, so messages to it failed with "peer not found" (12/07 sm feedback). Updating Codex is
+# the user's call, not something an agent should answer for them.
+CODEX_QUIET = ['-c', 'check_for_update_on_startup=false']
+
+
 def launcher(kind, args):
     test = os.environ.get('SM_TEST_LAUNCHER')  # tests: a stand-in agent, also for viewers in child processes
     if test:
@@ -71,7 +77,7 @@ def launcher(kind, args):
     if kind == 'shell':
         # A shell pane (dev server, logs): held like an agent so it survives the app, no engine session.
         return [os.environ.get('SHELL') or '/bin/sh', '-l'] + list(args)
-    return [peer_core.python(), str(BIN / 'peer-session'), kind] + list(args)
+    return [peer_core.python(), str(BIN / 'peer-session'), kind] + (CODEX_QUIET if kind == 'codex' else []) + list(args)
 
 
 def holder_alive(entry):
