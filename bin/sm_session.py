@@ -1276,14 +1276,50 @@ REBOOT_NOTE = '[%s 재부팅, 하던 일을 이어가주세요.]'
 BUSY_STATES = ('working', 'waiting-on', 'blocked')
 
 
-def restore():
+def boot_time():
+    """When this machine started (epoch seconds), or None."""
+    try:
+        for line in Path('/proc/stat').read_text().splitlines():
+            if line.startswith('btime '):
+                return float(line.split()[1])
+    except OSError:
+        pass
+    try:
+        out = subprocess.run(['sysctl', '-n', 'kern.boottime'], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = re.search(r'sec = (\d+)', out)
+    return float(found.group(1)) if found else None
+
+
+def restore(again=False):
     """At login/boot, bring back every session whose holder died without exiting (a reboot, a crash): it was alive
     when the machine went down. One that was working is also told to carry on — a resumed agent waits at its prompt,
     so after a reboot SEOL had to type "마저 진행해봐" into it (11/16). Ended ones (stopped, or put to sleep by
-    `sm sleep`) stay ended."""
-    done = []
+    `sm sleep`) stay ended.
+
+    Once per boot, and only where a holder was killed: loading the login job again (install.sh) ran this mid-day and
+    woke every entry ever left without an exit record, down to Fine tabs from 11/01 — 185 sessions, 168 Claude at once,
+    the Mac deep in swap, and an agent picked up a payment check from weeks before (12/08). A holder that ends in order
+    leaves .exit and removes its .json; one killed with the machine leaves the .json. An entry with neither died some
+    older way long ago and stays down until asked for (sm resume NAME)."""
+    boot = boot_time()
+    stamp = state_dir() / 'restored-boot'
+    try:
+        ran = float(stamp.read_text())
+    except (OSError, ValueError):
+        ran = None
+    if boot and ran and abs(ran - boot) < 60 and not again:
+        return dict(restored=[], note='already ran after this boot; sm restore --again runs it once more')
+    if boot:
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(str(boot))
+    done, left = [], 0
     for entry in entries():
         if entry.get('host') != peer_core.host() or status(entry) != 'dead':
+            continue
+        if entry.get('slept') or not (entry.get('hold') and Path(entry['hold']).with_suffix('.json').exists()):
+            left += 1
             continue
         name = entry['name']
         try:
@@ -1295,7 +1331,7 @@ def restore():
             done.append(result)
         except (ValueError, OSError, subprocess.SubprocessError) as error:
             done.append(dict(action='failed', name=name, error=str(error)))
-    return dict(restored=done)
+    return dict(restored=done, left=left)
 
 
 def tell_to_carry_on(entry, row):

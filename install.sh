@@ -152,6 +152,11 @@ if [ $services = 0 ]; then
 elif [ $mac = 1 ]; then
     agents="$HOME/Library/LaunchAgents"; mkdir -p "$agents"
     for p in dev.sm.restore dev.sm.sleep; do
+        # Loading a job runs it (RunAtLoad), and restore is for after a reboot: reloading it on every install woke
+        # 185 old sessions at once (12/08). Load only what changed or is not loaded.
+        if cmp -s "$here/service/$p.plist" "$agents/$p.plist" && launchctl print "gui/$(id -u)/$p" >/dev/null 2>&1; then
+            continue
+        fi
         cp "$here/service/$p.plist" "$agents/$p.plist"
         launchctl bootout "gui/$(id -u)/$p" 2>/dev/null || true
         launchctl bootstrap "gui/$(id -u)" "$agents/$p.plist" 2>/dev/null || echo "· launchctl could not load $p (load it after login)"
@@ -159,7 +164,9 @@ elif [ $mac = 1 ]; then
 elif command -v systemctl >/dev/null 2>&1; then
     units="$HOME/.config/systemd/user"; mkdir -p "$units"
     cp "$here"/service/sm-restore.service "$here"/service/sm-sleep.service "$here"/service/sm-sleep.timer "$units/"
-    systemctl --user daemon-reload && systemctl --user enable --now sm-restore.service sm-sleep.timer >/dev/null 2>&1 \
+    # restore is enabled for the next boot, not started: it is for after a reboot (see the Mac branch above)
+    systemctl --user daemon-reload && systemctl --user enable sm-restore.service sm-sleep.timer >/dev/null 2>&1 \
+        && systemctl --user start sm-sleep.timer >/dev/null 2>&1 \
         || echo "· systemd --user is not running here; enable sm-restore.service and sm-sleep.timer later"
 fi
 

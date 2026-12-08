@@ -186,6 +186,19 @@ class SmSessionTests(unittest.TestCase):
         self.assertIn('agent claude -ry sid-1', self.tail())
         self.assertEqual(sm.load('lane')['hold'], entry['hold'])  # same socket: panels keep pointing at it
 
+    def test_restore_runs_once_per_boot_and_only_where_a_holder_was_killed(self):
+        self.spawn()
+        entry = sm.load('lane'); entry['session'] = 'sid-1'; sm.write(sm.entry_path('lane'), entry)
+        self.kill_holder()
+        # no exit record and no holder files at all: an entry that died long ago, not with this boot
+        sm.write(sm.entry_path('old'), dict(entry, name='old', hold=str(Path(entry['hold']).with_name('gone.sock'))))
+        with patch.object(sm, 'boot_time', lambda: 1000.0):
+            out = sm.restore()
+            self.assertEqual(([r['name'] for r in out['restored']], out['left']), (['lane'], 1))
+            self.kill_holder()
+            self.assertEqual(sm.restore()['restored'], [])  # the login job loaded again by a reinstall
+            self.assertEqual([r['name'] for r in sm.restore(again=True)['restored']], ['lane'])
+
     def test_a_reboot_brings_back_every_live_session_and_tells_the_busy_ones_to_carry_on(self):
         rows = {}
         for name, state in (('busy', 'working'), ('ended-busy', 'gone'), ('calm', 'idle')):
