@@ -18,6 +18,10 @@ import sys
 import time
 
 BIN = Path(__file__).resolve().parent
+# Set by the Mac CLI for the session-layer calls it makes inside one of its own commands: that command is recorded
+# once, by the CLI, and its inner calls would only blur the trail (12/08: a ws new that worked read "workspace exists ✗").
+# Taken out of the environment at once, so nothing this command starts inherits it.
+INNER = bool(os.environ.pop('SM_USAGE_INNER', None))
 STREAMING = {'watch', 'attach'}  # long-lived viewers the app runs; nothing to learn from their duration
 LIMIT = 2 * 1024 * 1024
 
@@ -66,7 +70,7 @@ def append(path, entry):
 
 def record(argv, code, error, seconds):
     caller = who()
-    if not caller or not argv or argv[0] in STREAMING or (argv[0] == 'state' and '--watch' in argv):
+    if INNER or not caller or not argv or argv[0] in STREAMING or (argv[0] == 'state' and '--watch' in argv):
         return
     try:
         entry = dict(at=round(time.time(), 3), host=host(), who=caller, ok=code == 0, code=code,
