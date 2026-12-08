@@ -45,7 +45,8 @@ HELP = '''sm — sessions: where agents live and whether they are alive (tmux's 
                             read it first (sm tail) — a choice that is the user's to make is not yours to answer
   sm run HOST [--cwd DIR] -- CMD [ARGS…]   Run a command on any machine (ssh where it reaches, else the
                             relay tunnel — Arch → Mac works although the Mac has no ssh login)
-  sm cp [HOST:]SRC [HOST:]DST   Copy files or folders between machines, any direction
+  sm cp [HOST:]SRC [HOST:]DST   Copy files or folders between machines, any direction. DIR/ (with the slash)
+                            copies what is in DIR into DST, as rsync; DIR alone puts the folder itself in DST
   sm where [NAME[@HOST]]    Where NAME runs and is shown: host, workspace/tab/pane (null if none), fine_tab,
                             on_screen (a screen shows it now), last_seen. No NAME: yourself
   sm state NAME[@HOST] [--watch]   What a screen should show: asleep|stopped|waking|ready|tmux|gone (one JSON
@@ -235,10 +236,16 @@ def place(spec):
 
 
 def copy(src, dst):
-    """Copy a file or folder between any two machines: scp where ssh reaches, the relay where it doesn't."""
+    """Copy a file or folder between any two machines: scp where ssh reaches, the relay where it doesn't.
+
+    A folder named with a slash at the end (DIR/) gives what is in it, as rsync does: DST gets DIR's files, not a DIR
+    inside it. Without the slash the folder itself is copied (cp -R, scp -r). scp nested DIR/ into DST/DIR while the
+    Mac's own cp did not, so the same command meant two things (sm feedback 12/08)."""
     import tempfile, peer_remote
     (sh, sp), (dh, dp) = place(src), place(dst)
     me = peer_core.host()
+    if sp.endswith('/') and (os.path.isdir(os.path.expanduser(sp)) if sh == me else remote_test(sh, sp)):
+        return copy_contents(sh, sp, dh, dp)
     if sh == me and dh == me:
         sys.exit(subprocess.run(['cp', '-R', os.path.expanduser(sp), os.path.expanduser(dp)]).returncode)
     direct_src, direct_dst = (sh == me or sm.direct(sh)), (dh == me or sm.direct(dh))
@@ -281,6 +288,30 @@ def copy(src, dst):
             if not sm.direct(dh) and (dp.endswith('/') or remote_test(dh, dp)):  # scp already does this
                 target = dp.rstrip('/') + '/' + local.name
             deliver(dh, local, target)
+
+
+def copy_contents(sh, sp, dh, dp):
+    """What is in folder SP on SH, into folder DP on DH (made when missing): one tarball, over ssh or the relay."""
+    import tempfile
+    me = peer_core.host()
+    if sh == me and dh == me:
+        os.makedirs(os.path.expanduser(dp), exist_ok=True)
+        sys.exit(subprocess.run(['cp', '-R', os.path.expanduser(sp) + '.', os.path.expanduser(dp)]).returncode)
+    with tempfile.TemporaryDirectory(prefix='smcp') as tmp:
+        tarball = Path(tmp) / 'contents.tar'
+        if sh == me:
+            subprocess.run(TAR + ['-C', os.path.expanduser(sp), '-cf', str(tarball), '.'], check=True)
+        else:
+            there = '/tmp/smcp-' + secrets_hex() + '.tar'
+            remote_ok(sh, TAR + ['-C', sp, '-cf', there, '.'])
+            fetch(sh, there, tarball); remote_ok(sh, ['rm', '-f', there])
+        if dh == me:
+            os.makedirs(os.path.expanduser(dp), exist_ok=True)
+            subprocess.run(['tar', '-C', os.path.expanduser(dp), '-xf', str(tarball)], check=True)
+        else:
+            there = '/tmp/smcp-' + secrets_hex() + '.tar'
+            deliver(dh, tarball, there)
+            remote_ok(dh, ['mkdir', '-p', dp]); remote_ok(dh, ['tar', '-C', dp, '-xf', there]); remote_ok(dh, ['rm', '-f', there])
 
 
 # tar without macOS metadata (provenance xattrs make Linux tar warn); env keeps Apple's copyfile out too
@@ -957,7 +988,7 @@ def main(argv):
         sys.exit(peer_remote.run(a.host, cmd, a.cwd))
     elif verb == 'cp':
         if len(rest) != 2:
-            sys.exit('usage: sm cp [HOST:]SRC [HOST:]DST   (folders too; HOST is mac, arch, …)')
+            sys.exit('usage: sm cp [HOST:]SRC [HOST:]DST   (folders too: DIR/ copies its contents, DIR the folder; HOST is mac, arch, …)')
         copy(*rest)
     elif verb == 'where':
         # no NAME: this session itself (an agent asking where it runs and where the user sees it)

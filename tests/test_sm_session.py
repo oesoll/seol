@@ -279,6 +279,32 @@ class SmSessionTests(unittest.TestCase):
         self.assertEqual(sent, [('far', 'note.txt', '~/inbox/note.txt'), ('far', 'note.txt', '~/renamed.txt'),
                                 ('far', 'note.txt', '~/fresh/note.txt')])
 
+    def test_a_folder_named_with_a_slash_copies_its_contents_everywhere(self):
+        # 12/08: sm cp DIR/ arch:DST/ made DST/DIR over scp, while the Mac's cp gave DST DIR's files.
+        (self.temp / 'cfg/hosts.json').write_text(json.dumps({'far': {'relay': 'hub'}}))
+        copy = runpy.run_path(str(BIN / 'sm-session'))['copy']
+        src = self.work / 'site'; (src / 'css').mkdir(parents=True)
+        (src / 'index.html').write_text('i'); (src / 'css/a.css').write_text('a')
+        def remote_ok(host, argv):   # "far" is this machine's own disk, reached as if it were another
+            if subprocess.run(argv, capture_output=True).returncode:
+                raise ValueError(host + ': failed')
+        fakes = dict(remote_ok=remote_ok, remote_test=lambda host, path: os.path.isdir(path),
+                     fetch=lambda host, a, b: shutil.copy(a, b), deliver=lambda host, a, b: shutil.copy(a, b))
+        with patch.dict(copy.__globals__, fakes), patch.object(copy.__globals__['sm'], 'direct', return_value=None):
+            copy(str(src) + '/', 'far:' + str(self.work / 'sent') + '/')
+            copy('far:' + str(src) + '/', str(self.work / 'fetched'))
+            with self.assertRaises(SystemExit) as done:
+                copy(str(src) + '/', str(self.work / 'here'))
+            self.assertEqual(done.exception.code, 0)
+            (self.work / 'nested').mkdir()
+            copy(str(src), 'far:' + str(self.work / 'nested'))
+        for dst in ('sent', 'fetched', 'here'):
+            with self.subTest(dst=dst):
+                self.assertEqual((self.work / dst / 'index.html').read_text(), 'i')
+                self.assertEqual((self.work / dst / 'css/a.css').read_text(), 'a')
+                self.assertFalse((self.work / dst / 'site').exists())
+        self.assertEqual((self.work / 'nested/site/css/a.css').read_text(), 'a')
+
     def test_a_shell_that_cannot_start_fails_the_spawn_and_tail_still_says_why(self):
         with patch.object(sm, 'launcher', lambda kind, args: ['/bin/sh', '-c', 'echo "python: cannot open run.py"; exit 126']):
             with self.assertRaisesRegex(ValueError, 'exited during startup: python: cannot open run.py'):
