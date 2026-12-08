@@ -27,6 +27,21 @@ class AttentionHookTests(unittest.TestCase):
         for kind in ('UserPromptSubmit', 'PostToolUse', 'Stop', 'SessionEnd', 'Interrupt'):
             self.assertIsNone(hook.event_state({'hook_event_name': kind, 'last_assistant_message': '끝났어요.'}), kind)
 
+    def test_a_reinstall_leaves_our_hook_where_it_is(self):
+        # Codex trusts hooks by text and place: moving ours behind a hook added later stopped new Codex sessions (12/08)
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            args = ['python3', str(ROOT / 'install-attention-hooks.py'), '--home', str(root), '--host', 'mac']
+            subprocess.run(args, check=True, capture_output=True)
+            path = root / '.codex/hooks.json'
+            codex = json.loads(path.read_text())
+            codex['hooks']['Stop'].append({'hooks': [{'type': 'command', 'command': 'added-later', 'timeout': 3}]})
+            path.write_text(json.dumps(codex, ensure_ascii=False, indent=2) + '\n')
+            placed = path.read_text()
+            again = subprocess.run(args, check=True, capture_output=True, text=True)
+            self.assertEqual(path.read_text(), placed)
+            self.assertNotIn('review and trust', again.stdout)
+
     def test_install_is_idempotent_and_remove_preserves_other_hooks_and_settings(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
