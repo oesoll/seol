@@ -351,6 +351,44 @@ def test_long_input_while_the_agent_writes_never_wedges_the_holder():
     v.close()
 
 
+def rejoined(sock, n, wait=5.0):
+    """Attach with --rejoin N and a re-entry command that records its arguments; return them."""
+    out = os.path.join(TMP, 'rejoin-%d' % time.time_ns())
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execv(BIN, [BIN, 'attach', '--sock', sock, '--rejoin', str(n), '--',
+                       '/bin/sh', '-c', 'echo "$@" > ' + out, 'sh', 'sm-session', 'attach', 'NAME'])
+    end = time.time() + wait
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            try:
+                os.read(fd, 65536)
+            except OSError:
+                pass
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        if done:
+            break
+    os.close(fd)
+    return open(out).read().split() if os.path.exists(out) else None
+
+
+def test_rejoin_after_a_failed_connect_counts_up():
+    assert rejoined(os.path.join(TMP, 'nobody.sock'), 2) == ['sm-session', 'attach', 'NAME', '--rejoin', '3']
+
+
+def test_rejoin_after_a_clean_exit_starts_over():
+    sock, _ = start('rj0', '/bin/sh', '-c', 'sleep 0.2; exit 0')
+    assert rejoined(sock, 4) == ['sm-session', 'attach', 'NAME', '--rejoin', '0']
+
+
+def test_rejoin_counts_a_quick_failure_and_forgets_a_late_one():
+    sock, _ = start('rj1', '/bin/sh', '-c', 'sleep 0.3; exit 4')
+    assert rejoined(sock, 1) == ['sm-session', 'attach', 'NAME', '--rejoin', '2']
+    sock, _ = start('rj2', '/bin/sh', '-c', 'sleep 1.4; exit 4')
+    assert rejoined(sock, 1) == ['sm-session', 'attach', 'NAME', '--rejoin', '0']
+
+
 def main():
     tests = [v for k, v in globals().items() if k.startswith('test_')]
     failed = 0

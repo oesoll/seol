@@ -25,6 +25,14 @@ const T_EXIT: u8 = 11; // holder → client: i32 exit code
 const T_STATUS_R: u8 = 12; // holder → client: status JSON
 const T_TAIL: u8 = 5; // client → holder: ask for the replay ring
 const T_TAIL_R: u8 = 13; // holder → client: ring bytes
+// Lending the PTY (front ends on this machine): the borrower reads and writes the master itself, so keys and output
+// skip this process. The holder keeps its own copy of the master open, so the agent gets no hangup when the borrower
+// goes away (quit or crash), and reads again from then on. The borrower sends what it read back on a second
+// connection (TEE), which keeps the screen model, the ring and the other viewers current.
+const T_LEND: u8 = 7; // client → holder: cols u16, rows u16 (its size); answered with LENT
+const T_TEE: u8 = 8; // client → holder: none; the rest of this connection is the raw output the borrower read
+const T_RETURN: u8 = 9; // client → holder: none; the borrower has stopped reading the master
+const T_LENT: u8 = 15; // holder → client: "ok" with the master fd attached (SCM_RIGHTS), then OUTPUT (the screen); or "busy"
 
 const MAX_CLIENT_BACKLOG: usize = 8 << 20; // a viewer this far behind is dropped, the agent never waits
 const MAX_INPUT_BACKLOG: usize = 8 << 20; // an agent this far behind is not reading at all; more input for it is dropped
@@ -39,8 +47,10 @@ fn usage() -> ! {
       prints {{\"holder\":PID,\"child\":PID,\"sock\":PATH}}. PATH.json describes it; PATH.exit
       holds the exit code after CMD ends. CMD sees PEER_HOLD_SOCK=PATH; front-end ids
       (FINE_TAB_ID, SM_PANE_ID, TMUX_PANE) are not inherited — pass them with --env.
-  peer-hold attach --sock PATH [--detach-key] [--passive]
+  peer-hold attach --sock PATH [--detach-key] [--passive] [--rejoin N -- CMD [ARGS...]]
       Attach this terminal. Closing the terminal detaches; the agent keeps running.
+      --rejoin: when the connection ends (or cannot be made), restore the terminal and exec
+      CMD ARGS --rejoin N', N' = N+1 after a failed connect or a drop / non-zero exit within 1 s, else 0.
       The agent's size follows the viewer that last typed; --passive never sets it (side views).
       --detach-key: Ctrl-\\ detaches too (off by default so agents keep that key).
   peer-hold tail --sock PATH [--lines N] [--raw]
@@ -88,10 +98,11 @@ struct Opts {
     raw: bool,
     env: Vec<(String, String)>,
     command: Vec<String>,
+    rejoin: Option<u32>,
 }
 
 fn parse(rest: &[String]) -> Opts {
-    let mut o = Opts { sock: None, file: None, cwd: None, cols: 120, rows: 40, ring: 1 << 20, detach_key: false, passive: false, lines: 40, raw: false, env: vec![], command: vec![] };
+    let mut o = Opts { sock: None, file: None, cwd: None, cols: 120, rows: 40, ring: 1 << 20, detach_key: false, passive: false, lines: 40, raw: false, env: vec![], command: vec![], rejoin: None };
     let mut i = 0;
     let val = |i: usize| rest.get(i + 1).cloned().unwrap_or_else(|| usage());
     while i < rest.len() {
@@ -106,6 +117,7 @@ fn parse(rest: &[String]) -> Opts {
             "--passive" => { o.passive = true; i += 1 }
             "--lines" => { o.lines = val(i).parse().unwrap_or_else(|_| usage()); i += 2 }
             "--raw" => { o.raw = true; i += 1 }
+            "--rejoin" => { o.rejoin = Some(val(i).parse().unwrap_or_else(|_| usage())); i += 2 }
             "--env" => {
                 let kv = val(i);
                 let (k, v) = kv.split_once('=').unwrap_or_else(|| usage());
@@ -294,6 +306,58 @@ fn flush_out(stream: &mut UnixStream, out: &mut VecDeque<u8>) -> bool {
     true
 }
 
+/// Send `data` with `fd` attached (SCM_RIGHTS); true when all of it went.
+fn send_with_fd(sock: RawFd, data: &[u8], fd: RawFd) -> bool {
+    unsafe {
+        let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: data.len() };
+        let space = libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as usize;
+        let mut cbuf = vec![0u8; space];
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr() as *mut _;
+        msg.msg_controllen = space as _;
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+        std::ptr::copy_nonoverlapping(&fd as *const RawFd as *const u8, libc::CMSG_DATA(cmsg), std::mem::size_of::<RawFd>());
+        libc::sendmsg(sock, &msg, 0) == data.len() as isize
+    }
+}
+
+/// What a borrower's copy connection still carries: read until EOF, `quiet` without data, or `limit` in all.
+fn drain_copy(stream: &mut UnixStream, quiet: Duration, limit: Duration) -> Vec<u8> {
+    let mut got = Vec::new();
+    let end = std::time::Instant::now() + limit;
+    let mut tmp = vec![0u8; 64 * 1024];
+    loop {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let mut p = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        if unsafe { libc::poll(&mut p, 1, quiet.min(left).as_millis() as i32) } <= 0 {
+            break;
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => got.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    got
+}
+
+fn keep_ring(ring: &mut VecDeque<u8>, data: &[u8], cap: usize) {
+    ring.extend(data);
+    if ring.len() > cap {
+        let extra = ring.len() - cap;
+        ring.drain(..extra);
+    }
+}
+
 fn drain_fd(fd: RawFd) {
     let mut b = [0u8; 64];
     while unsafe { libc::read(fd, b.as_mut_ptr() as *mut _, b.len()) } > 0 {}
@@ -382,6 +446,14 @@ fn start(rest: &[String]) {
     }
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum Role {
+    Viewer,   // HELLO/INPUT/STATUS…: gets OUTPUT frames when attached
+    Lease,    // holds the master itself (LEND); gets no OUTPUT
+    Tee,      // raw copy of what the borrower read
+    Returned, // a lease that ended with RETURN
+}
+
 struct Client {
     id: u64,
     stream: UnixStream,
@@ -389,6 +461,7 @@ struct Client {
     out: VecDeque<u8>,
     attached: bool,
     size: Option<(u16, u16)>, // None: passive viewer (never sets the PTY size)
+    role: Role,
 }
 
 fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: Vec<CString>, c_cwd: CString, ready_w: RawFd) -> ! {
@@ -449,7 +522,7 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
 
     let started = now_secs();
     let meta = format!(
-        "{{\"holder\":{},\"child\":{},\"sock\":{},\"cwd\":{},\"cmd\":[{}],\"env\":[{}],\"started\":{:.3}}}\n",
+        "{{\"holder\":{},\"child\":{},\"sock\":{},\"cwd\":{},\"cmd\":[{}],\"env\":[{}],\"started\":{:.3},\"lends\":true}}\n",
         std::process::id(),
         child,
         json_str(&sock.to_string_lossy()),
@@ -459,6 +532,8 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
         o.env.iter().map(|(k, v)| json_str(&format!("{k}={v}"))).collect::<Vec<_>>().join(","),
         started
     );
+    // "lends": this holder answers LEND (7). A borrower checks it first: an older holder ignores the frame and
+    // would leave the borrower waiting for a reply that never comes.
     let _ = std::fs::write(sock.with_extension("json"), meta);
 
     let mut ring: VecDeque<u8> = VecDeque::with_capacity(o.ring.min(1 << 16));
@@ -475,6 +550,15 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
     let mut buf = vec![0u8; 64 * 1024];
     // What viewers typed or pasted and the pty has not taken yet (see feed_input).
     let mut input: VecDeque<u8> = VecDeque::new();
+    // The client the master is lent to, the connection carrying its copy of the output, and since when a lease that
+    // ended waits for that copy to drain (reading the master resumes after it).
+    let mut lease: Option<u64> = None;
+    let mut tee: Option<u64> = None;
+    let mut handback: Option<f64> = None;
+    let mut nudge = false; // the copy may be short (the borrower crashed, or its copy stopped): redraw on resume
+    let mut lent_before = false;
+    let mut copied: Vec<u8> = Vec::new();
+    let mut lend_req: Option<(u64, Option<(u16, u16)>)> = None;
 
     loop {
         // Reap the child; once it's gone, drain what's left and say so.
@@ -486,12 +570,24 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
             }
         }
         if let Some(code) = exit_code {
-            loop {
-                let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut _, buf.len()) };
-                if n <= 0 { break }
-                screen.feed(&buf[..n as usize]);
+            if lease.is_none() && tee.is_none() {
+                loop {
+                    let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut _, buf.len()) };
+                    if n <= 0 { break }
+                    screen.feed(&buf[..n as usize]);
+                    for c in clients.iter_mut().filter(|c| c.attached) {
+                        c.out.extend(frame(T_OUTPUT, &buf[..n as usize]));
+                    }
+                }
+            } else {
+                // The borrower reads the agent's last output; take its copy until it stops.
+                let mut last = Vec::new();
+                if let Some(c) = clients.iter_mut().find(|c| Some(c.id) == tee) {
+                    last = drain_copy(&mut c.stream, Duration::from_millis(150), Duration::from_secs(1));
+                }
+                screen.feed(&last);
                 for c in clients.iter_mut().filter(|c| c.attached) {
-                    c.out.extend(frame(T_OUTPUT, &buf[..n as usize]));
+                    c.out.extend(frame(T_OUTPUT, &last));
                 }
             }
             // The last screen outlives the agent, so a viewer opened later (after an app restart) shows what
@@ -515,7 +611,7 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
         }
 
         let mut pfds = vec![
-            libc::pollfd { fd: master, events: libc::POLLIN | if input.is_empty() { 0 } else { libc::POLLOUT }, revents: 0 },
+            libc::pollfd { fd: master, events: (if lent_before { 0 } else { libc::POLLIN }) | if input.is_empty() { 0 } else { libc::POLLOUT }, revents: 0 },
             libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: sig_r, events: libc::POLLIN, revents: 0 },
         ];
@@ -537,8 +633,8 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
             drain_fd(sig_r);
         }
 
-        // Always drain the PTY, viewer or not: an undrained TUI stalls.
-        if woke || pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+        // Always drain the PTY, viewer or not: an undrained TUI stalls. Lent, the borrower drains it.
+        if !lent_before && (woke || pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0) {
             let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut _, buf.len()) };
             if n > 0 {
                 let data = &buf[..n as usize];
@@ -566,20 +662,39 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
                 s.set_nonblocking(true).ok();
                 set_cloexec(s.as_raw_fd());
                 next_id += 1;
-                clients.push(Client { id: next_id, stream: s, inbuf: Vec::new(), out: VecDeque::new(), attached: false, size: None });
+                clients.push(Client { id: next_id, stream: s, inbuf: Vec::new(), out: VecDeque::new(), attached: false, size: None, role: Role::Viewer });
             }
         }
 
-        let viewers = clients.iter().filter(|c| c.attached).count();
+        let viewers = clients.iter().filter(|c| c.attached || c.role == Role::Lease).count();
         // Viewers that set the size are someone's screen (an sm or Fine pane); passive ones (a leftover tmux
         // viewer) are not. sm keeps a workspace awake while anyone actually looks at it.
-        let active = clients.iter().filter(|c| c.attached && c.size.is_some()).count();
+        // A borrower is someone's screen whatever size it asked with.
+        let active = clients.iter().filter(|c| (c.attached && c.size.is_some()) || c.role == Role::Lease).count();
         if active > 0 {
             last_seen = now_secs();  // someone looked at it: sm counts idle time from here, not from an older turn
         }
         let mut dead = vec![false; clients.len()];
         for (i, c) in clients.iter_mut().enumerate() {
             let rev = pfds.get(3 + i).map_or(0, |p| p.revents); // clients accepted this round have no pollfd yet
+            if c.role == Role::Tee {
+                if woke || rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                    let mut tmp = vec![0u8; 64 * 1024];
+                    loop {
+                        match c.stream.read(&mut tmp) {
+                            Ok(0) => { dead[i] = true; break }
+                            Ok(n) => {
+                                copied.extend_from_slice(&tmp[..n]);
+                                if copied.len() >= 1 << 20 { break }
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_) => { dead[i] = true; break }
+                        }
+                    }
+                }
+                continue;
+            }
             if woke || rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                 let mut tmp = [0u8; 16 * 1024];
                 match c.stream.read(&mut tmp) {
@@ -592,7 +707,8 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
                     match t {
                         T_HELLO => {
                             c.size = read_size(&p);
-                            let (nc, nr) = match c.size { Some(sz) => { owner = Some(c.id); sz } None => (cols, rows) };
+                            // Lent, the borrower keeps the size: a viewer that attaches meanwhile gets the screen as it is.
+                            let (nc, nr) = match c.size { Some(sz) if lease.is_none() => { owner = Some(c.id); sz } _ => (cols, rows) };
                             // A same-size attach does not resize or signal the agent.
                             if (nc, nr) != (cols, rows) {
                                 cols = nc;
@@ -604,7 +720,7 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
                             c.attached = true;
                         }
                         T_INPUT => {
-                            if owner != Some(c.id) {
+                            if owner != Some(c.id) && lease.is_none() {
                                 if let Some((nc, nr)) = c.size {
                                     owner = Some(c.id);
                                     if (nc, nr) != (cols, rows) {
@@ -622,7 +738,7 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
                         T_RESIZE => {
                             if let Some((nc, nr)) = read_size(&p) {
                                 c.size = Some((nc, nr));
-                                if owner == Some(c.id) && (nc, nr) != (cols, rows) {
+                                if owner == Some(c.id) && lease.is_none() && (nc, nr) != (cols, rows) {
                                     cols = nc;
                                     rows = nr;
                                     screen.resize(cols, rows);
@@ -637,10 +753,30 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
                             all.extend_from_slice(b);
                             c.out.extend(frame(T_TAIL_R, &all));
                         }
+                        T_LEND => lend_req = Some((c.id, read_size(&p))),
+                        T_TEE => {
+                            // Only while lent, and only one copy: anything else is closed.
+                            if lease.is_some() && tee.is_none() {
+                                c.role = Role::Tee;
+                                tee = Some(c.id);
+                                copied.extend(c.inbuf.drain(..));
+                            } else {
+                                dead[i] = true;
+                            }
+                            break;
+                        }
+                        T_RETURN => {
+                            if lease == Some(c.id) {
+                                lease = None;
+                                handback = Some(now_secs());
+                                c.role = Role::Returned;
+                                c.size = None;
+                            }
+                        }
                         T_STATUS => {
                             let s = format!(
-                                "{{\"holder\":{},\"child\":{},\"cols\":{},\"rows\":{},\"viewers\":{},\"active\":{},\"seen\":{:.3},\"ring\":{},\"started\":{:.3},\"cwd\":{}}}",
-                                std::process::id(), child, cols, rows, viewers, active, last_seen, ring.len(), started, json_str(&cwd.to_string_lossy())
+                                "{{\"holder\":{},\"child\":{},\"cols\":{},\"rows\":{},\"viewers\":{},\"active\":{},\"seen\":{:.3},\"ring\":{},\"started\":{:.3},\"cwd\":{},\"lent\":{}}}",
+                                std::process::id(), child, cols, rows, viewers, active, last_seen, ring.len(), started, json_str(&cwd.to_string_lossy()), lease.is_some()
                             );
                             c.out.extend(frame(T_STATUS_R, s.as_bytes()));
                         }
@@ -654,9 +790,107 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
                 }
             }
         }
+        // The borrower's copy of the output: the model, the ring and the other viewers take it as if read here.
+        if !copied.is_empty() {
+            for c in clients.iter_mut().filter(|c| c.attached) {
+                c.out.extend(frame(T_OUTPUT, &copied));
+                let _ = flush_out(&mut c.stream, &mut c.out);
+            }
+            screen.feed(&copied);
+            keep_ring(&mut ring, &copied, o.ring);
+            copied.clear();
+        }
         feed_input(master, &mut input);
+        let gone: Vec<u64> = clients.iter().zip(dead.iter()).filter(|(_, d)| **d).map(|(c, _)| c.id).collect();
         let mut i = 0;
         clients.retain(|_| { let keep = !dead[i]; i += 1; keep });
+        if lease.map_or(false, |l| gone.contains(&l)) {
+            // The borrower went away without RETURN (it quit or crashed): its last reads may not have been copied.
+            lease = None;
+            handback = Some(now_secs());
+            nudge = true;
+        }
+        if tee.map_or(false, |t| gone.contains(&t)) {
+            tee = None;
+            if lease.is_some() {
+                nudge = true; // the copy stopped while the borrower still reads
+            }
+        }
+        if handback.map_or(false, |t| now_secs() - t > 1.0) && tee.is_some() {
+            // A copy that never ends cannot keep the master unread.
+            let t = tee.take().unwrap();
+            clients.retain(|c| c.id != t);
+            nudge = true;
+        }
+        if let Some((id, size)) = lend_req.take() {
+            if lease.is_some() || tee.is_some() {
+                if let Some(c) = clients.iter_mut().find(|c| c.id == id) {
+                    c.out.extend(frame(T_LENT, b"busy"));
+                    let _ = flush_out(&mut c.stream, &mut c.out);
+                }
+            } else if clients.iter().any(|c| c.id == id) {
+                // Everything the agent wrote so far goes into the model first: from here on the borrower reads it.
+                loop {
+                    let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut _, buf.len()) };
+                    if n <= 0 { break }
+                    let data = &buf[..n as usize];
+                    for c in clients.iter_mut().filter(|c| c.attached) {
+                        c.out.extend(frame(T_OUTPUT, data));
+                    }
+                    screen.feed(data);
+                    keep_ring(&mut ring, data, o.ring);
+                }
+                if let Some((nc, nr)) = size {
+                    owner = Some(id);
+                    if (nc, nr) != (cols, rows) {
+                        cols = nc;
+                        rows = nr;
+                        screen.resize(cols, rows);
+                        set_winsize(master, cols, rows);
+                    }
+                }
+                let snapshot = screen.snapshot();
+                let c = clients.iter_mut().find(|c| c.id == id).unwrap();
+                c.stream.set_nonblocking(false).ok();
+                c.stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
+                let (a, b) = c.out.as_slices();
+                let flushed = c.stream.write_all(a).is_ok() && c.stream.write_all(b).is_ok();
+                c.out.clear();
+                let sent = flushed && send_with_fd(c.stream.as_raw_fd(), &frame(T_LENT, b"ok"), master);
+                c.stream.set_nonblocking(true).ok();
+                if sent {
+                    c.out.extend(frame(T_OUTPUT, &snapshot));
+                    c.role = Role::Lease;
+                    c.attached = false;
+                    c.size = size;
+                    lease = Some(id);
+                }
+            }
+        }
+        let lent_now = lease.is_some() || tee.is_some();
+        if lent_now || lent_before {
+            // The borrower sizes the PTY itself; the model follows.
+            if let Some((nc, nr)) = get_winsize(master) {
+                if (nc, nr) != (cols, rows) {
+                    cols = nc;
+                    rows = nr;
+                    screen.resize(cols, rows);
+                }
+            }
+        }
+        if lent_before && !lent_now {
+            handback = None;
+            // The borrower shared the master's open file, flags included: make sure reading it here cannot block.
+            set_nonblock(master);
+            if nudge {
+                // Part of the borrower's output never reached the model: one row smaller and back makes the agent redraw.
+                set_winsize(master, cols, rows.saturating_sub(1).max(1));
+                std::thread::sleep(Duration::from_millis(80));
+                set_winsize(master, cols, rows);
+            }
+            nudge = false;
+        }
+        lent_before = lent_now;
         // The owner left: the most recent remaining active viewer takes over the size.
         if owner.map_or(false, |o| !clients.iter().any(|c| c.id == o)) {
             owner = None;
@@ -715,23 +949,61 @@ impl Drop for RawMode {
 fn attach(rest: &[String]) {
     let o = parse(rest);
     let sock = o.sock.clone().unwrap_or_else(|| usage());
-    let mut stream = connect(&sock);
+    let began = std::time::Instant::now();
+    let mut stream = match (UnixStream::connect(&sock), o.rejoin) {
+        (Ok(s), _) => s,
+        (Err(_), Some(n)) => rejoin(&o.command, n + 1),
+        (Err(_), None) => connect(&sock),
+    };
     let sig_r = signal_pipe(&[libc::SIGWINCH]);
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     let (cols, rows) = get_winsize(1).or_else(|| get_winsize(0)).unwrap_or((o.cols, o.rows));
-    let code = {
+    let end = {
         let _raw = RawMode::enter();
         // Passive: 0x0 in HELLO and no RESIZE, so this viewer never changes the agent's size.
         let hello = if o.passive { size_payload(0, 0) } else { size_payload(cols, rows) };
         if stream.write_all(&frame(T_HELLO, &hello)).is_err() {
-            die("holder closed the connection");
+            End::Lost
+        } else {
+            attach_loop(&mut stream, sig_r, o.detach_key, o.passive)
         }
-        attach_loop(&mut stream, sig_r, o.detach_key, o.passive)
     };
-    std::process::exit(code);
+    if let (Some(n), false) = (o.rejoin, end == End::Detached) {
+        // The caller decides what comes next (sleep or crash → resume, a deliberate stop → wait). It counts quick
+        // failures so a session that cannot stay up is not reopened in a tight loop.
+        let quick = began.elapsed() < Duration::from_secs(1);
+        let failed = match end { End::Lost => quick, End::Exit(c) => c != 0 && quick, End::Detached => false };
+        drop(stream);
+        rejoin(&o.command, if failed { n + 1 } else { 0 });
+    }
+    std::process::exit(match end { End::Exit(c) => c, End::Lost => 1, End::Detached => 0 });
 }
 
-fn attach_loop(stream: &mut UnixStream, sig_r: RawFd, detach_key: bool, passive: bool) -> i32 {
+/// Run the caller's re-entry command with `--rejoin N` in place of this process (the terminal is already restored).
+fn rejoin(command: &[String], n: u32) -> ! {
+    if command.is_empty() {
+        die("--rejoin needs the re-entry command after --");
+    }
+    let mut args: Vec<CString> = command.iter().map(|a| CString::new(a.as_str()).unwrap_or_else(|_| die("NUL in argument"))).collect();
+    args.push(CString::new("--rejoin").unwrap());
+    args.push(CString::new(n.to_string()).unwrap());
+    let mut argv: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).collect();
+    argv.push(std::ptr::null());
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL); // an ignored signal would carry over the exec
+        libc::execvp(argv[0], argv.as_ptr());
+    }
+    die(format!("exec {}: {}", command[0], io::Error::last_os_error()))
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum End {
+    Exit(i32), // the holder said the agent ended
+    Lost,      // the connection ended without that
+    Detached,  // the detach key
+}
+
+fn attach_loop(stream: &mut UnixStream, sig_r: RawFd, detach_key: bool, passive: bool) -> End {
     let sfd = stream.as_raw_fd();
     let mut inbuf = Vec::new();
     let mut tmp = vec![0u8; 64 * 1024];
@@ -746,7 +1018,7 @@ fn attach_loop(stream: &mut UnixStream, sig_r: RawFd, detach_key: bool, passive:
         }
         if unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, -1) } < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted { continue }
-            return 1;
+            return End::Lost;
         }
         if pfds[1].revents & libc::POLLIN != 0 {
             drain_fd(sig_r);
@@ -754,7 +1026,7 @@ fn attach_loop(stream: &mut UnixStream, sig_r: RawFd, detach_key: bool, passive:
                 continue;
             }
             if let Some((c, r)) = get_winsize(1).or_else(|| get_winsize(0)) {
-                if stream.write_all(&frame(T_RESIZE, &size_payload(c, r))).is_err() { return 1 }
+                if stream.write_all(&frame(T_RESIZE, &size_payload(c, r))).is_err() { return End::Lost }
             }
         }
         if stdin_open && pfds.len() > 2 && pfds[2].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
@@ -764,14 +1036,14 @@ fn attach_loop(stream: &mut UnixStream, sig_r: RawFd, detach_key: bool, passive:
             } else {
                 let data = &tmp[..n as usize];
                 if detach_key && data.contains(&0x1c) {
-                    return 0;
+                    return End::Detached;
                 }
-                if stream.write_all(&frame(T_INPUT, data)).is_err() { return 1 }
+                if stream.write_all(&frame(T_INPUT, data)).is_err() { return End::Lost }
             }
         }
         if pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             match stream.read(&mut tmp) {
-                Ok(0) | Err(_) => return 1,
+                Ok(0) | Err(_) => return End::Lost,
                 Ok(n) => inbuf.extend_from_slice(&tmp[..n]),
             }
             while let Some((t, p)) = take_frame(&mut inbuf) {
@@ -779,7 +1051,7 @@ fn attach_loop(stream: &mut UnixStream, sig_r: RawFd, detach_key: bool, passive:
                     T_OUTPUT => raw_write_all(1, &p),
                     T_EXIT => {
                         let code = if p.len() >= 4 { i32::from_be_bytes([p[0], p[1], p[2], p[3]]) } else { 0 };
-                        return code;
+                        return End::Exit(code);
                     }
                     _ => {}
                 }

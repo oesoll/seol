@@ -11,13 +11,14 @@ One `peer-hold` per agent does that:
 ## Commands
 ```
 peer-hold start --sock PATH [--cwd DIR] [--env K=V]... [--cols C --rows R] [--ring BYTES] -- CMD...
-peer-hold attach --sock PATH [--detach-key] [--passive]
+peer-hold attach --sock PATH [--detach-key] [--passive] [--rejoin N -- CMD...]
 peer-hold status --sock PATH
 peer-hold tail --sock PATH [--lines N] [--raw]
 peer-hold screen --file PATH [--cols C --rows R]
 ```
 - `start` returns once the socket is up and prints `{"holder":PID,"child":PID,"sock":PATH}`. `PATH.json` holds cmd, cwd and start time; when CMD ends, its exit code is left in `PATH.exit` (the socket and .json are removed).
 - CMD gets `PEER_HOLD_SOCK=PATH`. It does not inherit the starter's `FINE_TAB_ID`, `SM_PANE_ID` or `TMUX_PANE`: with them, peer would take the session for the starter's tab or pane. To bind it to an sm pane, pass `--env SM_PANE_ID=<UUID>` explicitly.
+- `attach --rejoin N -- CMD...`: when the connection ends or cannot be made, restore the terminal and exec `CMD... --rejoin N'`, so the caller (`sm-session attach`) decides what follows without staying resident. N' is N+1 after a failed connect, or a dropped connection or non-zero exit within 1 s; otherwise 0. The detach key ends without it.
 - `attach` attaches the current terminal. Closing the terminal detaches it; the agent keeps running. A reconnect at the same size leaves the PTY size and the agent alone (the old redraw nudge, one row smaller and back 80 ms later, is gone).
 - `tail` is a diagnostic output log, not a screen restore. `--raw` includes past queries, so never replay it into a terminal.
 - On exit, `.screen` is `PHSC` + version byte `1` + cols/rows (u16 BE) + a frozen ANSI snapshot. It includes the last PTY output and drops an unfinished escape or UTF-8 prefix. Do not print the file directly; read it with `peer-hold screen --file …`.
@@ -37,6 +38,20 @@ A message is `[type u8][len u32 big-endian][payload]`.
 | 11 EXIT | holder→front | i32 exit code; the connection closes after it |
 | 12 STATUS | holder→front | JSON: holder, child, cols, rows, viewers, active, seen, ring, started, cwd |
 | 13 TAIL | holder→front | the diagnostic raw ring |
+| 7 LEND | front→holder | cols u16, rows u16. Asks for the PTY master itself (same machine only) |
+| 15 LENT | holder→front | `ok` with the master fd attached (SCM_RIGHTS), followed by one OUTPUT (the current screen); or `busy` (already lent) |
+| 8 TEE | front→holder | none; on a second connection, after which everything sent is the raw output the borrower read |
+| 9 RETURN | front→holder | none; the borrower has stopped reading the master |
+
+### Lending the PTY
+A front end on the same machine can read and write the agent's PTY itself instead of through this process (LEND). Keys and output then skip the holder: a keystroke echo through the lent fd took 0.006 ms against 0.048 ms through the holder socket (`hold/tests/test_lend.py`).
+- A holder that lends writes `"lends":true` into PATH.json. Check it before sending LEND: an older holder ignores the frame and never answers.
+- The holder keeps its own copy of the master open. The agent gets no hangup when the borrower goes away, quit or crash, and the holder reads again from then on.
+- While lent the holder does not read the master. The borrower copies what it read to the TEE connection; the screen model, the ring, STATUS and the other viewers (who get it as OUTPUT) follow that copy.
+- Giving it back: stop reading, send RETURN, then close TEE. The holder resumes once the copy has drained (at most 1 s). A borrower that ends without RETURN, or a copy that stops while lent, may have left output out of the model: on resume the holder makes the agent redraw (one row smaller and back).
+- The borrower sizes the PTY itself; the holder follows it, and other viewers do not resize while lent. STATUS has `lent`.
+- One borrower at a time. A borrower that stops reading without going away stalls the agent (a lent fd cannot be taken back); everything else keeps the "a viewer never makes the agent wait" rule.
+- The master's open file is shared, flags included: a borrower must keep it non-blocking (libghostty does).
 
 Several front ends can attach at once. The window size follows the active viewer that typed last (before any input, the active viewer that attached last). Passive viewers never change it. A front end more than 8 MB behind is dropped; a slow front end never makes the agent wait.
 
