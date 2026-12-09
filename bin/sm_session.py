@@ -368,16 +368,18 @@ def start_holder(entry, command):
     env = [('PATH=' + merged_path(e[5:])) if e.startswith('PATH=') else e for e in entry.get('env', [])]
     started = time.time()  # An engine can register before peer-hold's start command returns.
     serve = agy_serve() if entry.get('kind') == 'agy' and 'agy' in command else None
-    host = codex_host(command) if entry.get('kind') == 'codex' and not serve else None
+    # The host's check runs the codex the host would: the holder's PATH, not this process's (an app's is bare).
+    host = codex_host(command, dict(env_vars, **dict(e.split('=', 1) for e in env if '=' in e))) \
+        if entry.get('kind') == 'codex' and not serve else None
     if host:
-        # Native Codex: the host keeps the app-server and thread with no PTY; screens run the stock TUI (codex-seam.md).
+        # Native Codex: the host keeps the app-server and thread with no PTY; screens run the stock TUI.
         (sock.with_suffix('.d') / 'ready').unlink(missing_ok=True)  # a crashed host's marker would pass for this one's
         holder = [str(BIN / 'peer-hold'), 'start', '--no-pty', '--sock', str(sock), '--cwd', entry['cwd']] \
             + [a for e in env for a in ('--env', e)] + ['--'] + host
         entry['driver'] = 'codex'
     elif serve:
-        # Native agy: agy-tui serve holds the conversation itself, no PTY (agy-tui/design/seam.md). It takes the
-        # arguments peer-session's agy client would have had.
+        # Native agy: agy-tui serve holds the conversation itself, no PTY, and speaks peer-hold's protocol
+        # (hold/PROTOCOL.md). It takes the arguments peer-session's agy client would have had.
         holder = [serve, 'serve', '--sock', str(sock), '--cwd', entry['cwd']] + [a for e in env for a in ('--env', e)] \
             + ['--'] + command[command.index('agy') + 1:]
         entry['driver'] = 'agy'
@@ -881,7 +883,7 @@ def holder_status(entry):
 # ---------- native agy (agy-tui serve) ----------
 # An agy session can run without a PTY: `agy-tui serve` holds the conversation and keeps peer-hold's socket and file
 # contract (SOCK.json, .exit, .screen, STATUS), so status, sleep, restore and stop read it as they read peer-hold.
-# entry['driver'] == 'agy' marks such a session; tail, screen and attach ask serve instead (agy-tui/design/seam.md).
+# entry['driver'] == 'agy' marks such a session; tail, screen and attach ask serve instead.
 T_TAIL, T_TAIL_R, T_SCREEN, T_SCREEN_R = 5, 13, 6, 14
 
 
@@ -889,12 +891,18 @@ def agy_tui():
     return os.environ.get('SM_TEST_AGY_TUI') or str(BIN / 'agy-tui')
 
 
+def sm_config():
+    """What ~/.smux/sm.json says (SM_CONFIG: another file, so a test does not follow this machine's switches)."""
+    try:
+        value = json.loads(Path(os.environ.get('SM_CONFIG') or Path.home() / '.smux' / 'sm.json').read_text())
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def sm_setting(key, default=True):
     """A switch in ~/.smux/sm.json, where an app-started sm-session (Fine, the sm app) reads it too, unlike an env var."""
-    try:
-        value = json.loads((Path.home() / '.smux' / 'sm.json').read_text()).get(key, default)
-    except (OSError, ValueError, AttributeError):
-        return default
+    value = sm_config().get(key, default)
     return value if isinstance(value, bool) else default
 
 
@@ -929,7 +937,7 @@ def hold_rejoins():
 
 
 # ---------- native Codex (peer-hold --no-pty + peer-session codex --host) ----------
-# A Codex session can run with no PTY (agy-tui/design/codex-seam.md; SEOL 12/09: "codex쪽도 agy랑 똑같이"): peer-hold
+# A Codex session can run with no PTY (SEOL 12/09: "codex쪽도 agy랑 똑같이"): peer-hold
 # --no-pty holds `peer-session codex --host`, which owns the session's app-server and thread; each screen runs the stock
 # TUI (`codex --remote`) on its own terminal through `peer-hold view`, and no TUI runs while nobody looks.
 # entry['driver'] == 'codex' marks it. sm tail is the conversation as for any Codex; sm screen draws that tail.
@@ -957,12 +965,12 @@ def hold_usage():
     return out.stdout + out.stderr
 
 
-def codex_host(command):
+def codex_host(command, env=None):
     """The holder's child for a native Codex start, in place of peer-session's TUI launcher, or None (peer-hold's PTY, as
     before). Only an unattended start (sm's default -y: --ask keeps its approvals on a screen that can answer them), only
     with a peer-hold that has --no-pty and view, and only for a launch the host says it takes (`--host --check`: a
-    picker, fork, images or a profile stay on the PTY). Off: sm.json {"codex_native": false} or SM_CODEX_NATIVE=0;
-    SM_CODEX_NATIVE=1 overrides the file."""
+    picker, fork, images, a profile or a Codex older than the host was tried on stay on the PTY). env: the holder's.
+    Off: sm.json {"codex_native": false} or SM_CODEX_NATIVE=0; SM_CODEX_NATIVE=1 overrides the file."""
     choice = os.environ.get('SM_CODEX_NATIVE')  # 1: on whatever sm.json says (trying it where it is off), 0: off
     if choice == '0' or (choice != '1' and not sm_setting('codex_native')) or 'codex' not in command:
         return None
@@ -979,7 +987,7 @@ def codex_host(command):
     if '--no-pty' not in usage or '--sm-session' not in usage:
         return None
     try:
-        ok = subprocess.run(head + ['--host', '--check'] + rest, capture_output=True, timeout=10).returncode == 0
+        ok = subprocess.run(head + ['--host', '--check'] + rest, env=env, capture_output=True, timeout=10).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return None
     return head + ['--host'] + rest if ok else None
@@ -1094,10 +1102,7 @@ def idle_since(entry, row):
 def awake_prefixes():
     """Names never put to sleep, from ~/.smux/sm.json {"awake_prefixes": ["lane-"]}. For sessions reached outside
     peer (a supervisor that types into them by terminal), which a sleep would cut off; `sm awake NAME` does one."""
-    try:
-        return [p for p in json.loads((Path.home() / '.smux' / 'sm.json').read_text()).get('awake_prefixes', []) if p]
-    except (OSError, ValueError, AttributeError):
-        return []
+    return [p for p in sm_config().get('awake_prefixes') or [] if p]
 
 
 def last_used(entry, row):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A stand-in for agy-tui serve/attach (agy-tui/design/seam.md): the holder contract without agy."""
+"""A stand-in for agy-tui serve/attach: the holder contract without agy."""
 import json, os, signal, socket, sys, time
 from pathlib import Path
 

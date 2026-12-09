@@ -52,7 +52,7 @@ class SmSessionTests(unittest.TestCase):
         # SM_TEST_LAUNCHER reaches viewers started as child processes too: no test may start a real agent.
         self.env = patch.dict(os.environ, SM_STATE=str(self.temp / 'sm'), PEER_STATE=str(self.temp / 'peer'),
                               PEER_CONFIG=str(self.temp / 'cfg'), SM_TEST_LAUNCHER=str(fake),
-                              SM_READY_TIMEOUT='1')
+                              SM_READY_TIMEOUT='1', SM_CONFIG=str(self.temp / 'sm.json'))
         self.env.start()
         os.environ.pop('XDG_RUNTIME_DIR', None)  # no systemd scope in tests
         self.launch = patch.object(sm, 'launcher', fake_launcher); self.launch.start()
@@ -186,7 +186,7 @@ class SmSessionTests(unittest.TestCase):
         self.assertEqual(sm.status(sm.load('ag')), 'running')
         self.assertTrue(log.exists())
 
-    # ---------- native Codex (agy-tui/design/codex-seam.md) ----------
+    # ---------- native Codex ----------
 
     def native_codex_entry(self, name='cx', thread='T1'):
         """A native Codex entry as start_holder writes it, with the host's ready marker but no holder (status patched)."""
