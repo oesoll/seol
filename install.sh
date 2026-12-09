@@ -73,6 +73,14 @@ else
     echo "✗ needs Rust: install it (macOS: brew install rust; Linux: https://rustup.rs) and run this again"
 fi
 
+step "agy-tui (the full-screen client 'peer run agy' opens in a terminal)"
+# Without it, agy runs in peer's text client as before.
+if [ -n "$cargo" ]; then
+    PATH="$(dirname "$cargo"):$PATH" sh "$here/agy-tui/install.sh" "$smux/bin" || echo "· agy-tui did not build; agy keeps the text client"
+else
+    echo "· needs Rust; agy keeps the text client"
+fi
+
 step "hooks for Claude Code and Codex"
 # shellcheck disable=SC2086
 "$smux/bin/peer" install $peer_flags
