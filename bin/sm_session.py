@@ -10,6 +10,7 @@ Runs on every machine (Mac, Arch, NUC). The Mac app's `sm` CLI forwards session 
 """
 import contextlib
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -23,6 +24,7 @@ import socket
 import subprocess
 import sys
 import time
+import unicodedata
 
 BIN = Path(__file__).resolve().parent
 sys.path.insert(0, str(BIN))
@@ -146,6 +148,7 @@ def status(entry):
 
 def learn_session(entry, every=None):
     """Fill in the engine session id once the agent's hook has registered it with peer. every: see raw_peer_row."""
+    codex_follow(entry)
     if entry.get('session') or entry.get('kind') == 'shell':
         return entry
     # The conversation this start registered: alive and seen since the start. Taking the first row under the holder took
@@ -365,7 +368,14 @@ def start_holder(entry, command):
     env = [('PATH=' + merged_path(e[5:])) if e.startswith('PATH=') else e for e in entry.get('env', [])]
     started = time.time()  # An engine can register before peer-hold's start command returns.
     serve = agy_serve() if entry.get('kind') == 'agy' and 'agy' in command else None
-    if serve:
+    host = codex_host(command) if entry.get('kind') == 'codex' and not serve else None
+    if host:
+        # Native Codex: the host keeps the app-server and thread with no PTY; screens run the stock TUI (codex-seam.md).
+        (sock.with_suffix('.d') / 'ready').unlink(missing_ok=True)  # a crashed host's marker would pass for this one's
+        holder = [str(BIN / 'peer-hold'), 'start', '--no-pty', '--sock', str(sock), '--cwd', entry['cwd']] \
+            + [a for e in env for a in ('--env', e)] + ['--'] + host
+        entry['driver'] = 'codex'
+    elif serve:
         # Native agy: agy-tui serve holds the conversation itself, no PTY (agy-tui/design/seam.md). It takes the
         # arguments peer-session's agy client would have had.
         holder = [serve, 'serve', '--sock', str(sock), '--cwd', entry['cwd']] + [a for e in env for a in ('--env', e)] \
@@ -393,6 +403,9 @@ def screen_lines(name):
 
 def startup_failure(name):
     """Say why a session died starting. `sm tail` cannot: it reads the holder, which is gone by then."""
+    entry = read(entry_path(name))
+    if entry and codex_native(entry) and read_error(entry):
+        return name + ' exited during startup: ' + read_error(entry).splitlines()[-1][:300]
     lines = [line.strip() for line in screen_lines(name)]
     return name + ' exited during startup' + (': ' + lines[-1][:300] if lines else '') + '; last screen: sm screen ' + name
 
@@ -790,7 +803,8 @@ def resumable(entry):
         return any((home / 'projects').glob('*/' + sid + '.jsonl'))
     if entry.get('kind') != 'codex':
         return True
-    home = Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))
+    # The session's own Codex home: a Fine tab can keep its conversations in another account's (~/.fine/codex).
+    home = Path(entry_env(entry).get('CODEX_HOME') or os.environ.get('CODEX_HOME') or str(Path.home() / '.codex'))
     # Codex compresses an old rollout in place (.jsonl.zst) and opens it again on resume. Looking for .jsonl only, sm
     # took every compressed conversation for none: those agents never slept, and a reboot started them over from their
     # first prompt (12/04, fifteen on the Mac).
@@ -914,6 +928,138 @@ def hold_rejoins():
     return '--rejoin N' in out.stdout + out.stderr
 
 
+# ---------- native Codex (peer-hold --no-pty + peer-session codex --host) ----------
+# A Codex session can run with no PTY (agy-tui/design/codex-seam.md; SEOL 12/09: "codex쪽도 agy랑 똑같이"): peer-hold
+# --no-pty holds `peer-session codex --host`, which owns the session's app-server and thread; each screen runs the stock
+# TUI (`codex --remote`) on its own terminal through `peer-hold view`, and no TUI runs while nobody looks.
+# entry['driver'] == 'codex' marks it. sm tail is the conversation as for any Codex; sm screen draws that tail.
+CODEX_UNATTENDED = ('-y', '-ry', '-yr', '--dangerously-bypass-approvals-and-sandbox')
+VIEWER_ENV = ('LANG', 'LC_ALL', 'LC_CTYPE', 'COLORTERM')
+
+
+def codex_native(entry):
+    return entry.get('driver') == 'codex'
+
+
+def codex_ready(entry):
+    """The host's ready marker, written once its app-server is up and the session's thread is published (and again when
+    that thread changes): {thread, blank, socket, viewer}, viewer being the TUI's arguments after --remote URL. None
+    while the host starts."""
+    return read(Path(entry['hold']).with_suffix('.d') / 'ready') or None
+
+
+@functools.lru_cache(maxsize=1)
+def hold_usage():
+    try:
+        out = subprocess.run([str(BIN / 'peer-hold')], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return ''
+    return out.stdout + out.stderr
+
+
+def codex_host(command):
+    """The holder's child for a native Codex start, in place of peer-session's TUI launcher, or None (peer-hold's PTY, as
+    before). Only an unattended start (sm's default -y: --ask keeps its approvals on a screen that can answer them), only
+    with a peer-hold that has --no-pty and view, and only for a launch the host says it takes (`--host --check`: a
+    picker, fork, images or a profile stay on the PTY). Off: sm.json {"codex_native": false} or SM_CODEX_NATIVE=0;
+    SM_CODEX_NATIVE=1 overrides the file."""
+    choice = os.environ.get('SM_CODEX_NATIVE')  # 1: on whatever sm.json says (trying it where it is off), 0: off
+    if choice == '0' or (choice != '1' and not sm_setting('codex_native')) or 'codex' not in command:
+        return None
+    at = command.index('codex')
+    head, rest = command[:at + 1], command[at + 1:]
+    if os.environ.get('SM_TEST_LAUNCHER'):
+        if not os.environ.get('SM_TEST_CODEX_HOST'):
+            return None
+        head = [os.environ['SM_TEST_CODEX_HOST'], 'codex']
+    flags = rest[:rest.index('--')] if '--' in rest else rest
+    if not any(a in CODEX_UNATTENDED for a in flags):
+        return None
+    usage = hold_usage()
+    if '--no-pty' not in usage or '--sm-session' not in usage:
+        return None
+    try:
+        ok = subprocess.run(head + ['--host', '--check'] + rest, capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return head + ['--host'] + rest if ok else None
+
+
+def codex_viewer(ready):
+    """The stock TUI a screen runs for a native Codex session: the launcher peer-session uses (ccx or codex), pointed at
+    the session's app-server, resuming its thread (or, for a session with none yet, starting it)."""
+    test = os.environ.get('SM_TEST_LAUNCHER')
+    base = [test, 'codex-view'] if test else peer_core.launcher('codex')
+    viewer = list(ready.get('viewer') or [])
+    quiet = [] if CODEX_QUIET[1] in viewer else CODEX_QUIET
+    return base + quiet + ['--remote', 'unix://' + ready['socket']] + viewer
+
+
+def entry_env(entry):
+    return dict(e.split('=', 1) for e in entry.get('env', []) if '=' in e)
+
+
+def viewer_env(entry):
+    """What the TUI takes from the session's environment: its Codex home (a Fine tab can use another account's,
+    ~/.fine/codex) and locale, not the session's peer identity."""
+    return [k + '=' + v for k, v in entry_env(entry).items() if k.startswith('CODEX_') or k in VIEWER_ENV]
+
+
+def codex_follow(entry):
+    """The thread the host names as the session's (a /new moves it once its first turn lands) becomes sm's record."""
+    thread = (codex_ready(entry) or {}).get('thread') if codex_native(entry) else None
+    if thread and thread != entry.get('session') and status(entry) == 'running':
+        adopt_conversation(entry, dict(session=thread))
+    return entry
+
+
+def holder_busy(entry):
+    """Another thread of a native Codex host still works (the one a /new left): it keeps the session awake."""
+    if not codex_native(entry):
+        return False
+    row = raw_peer_row(entry)
+    return bool(row and row.get('holder_busy'))
+
+
+def fit_cells(line, cols):
+    """One line cut into rows of at most cols terminal cells (a wide character takes two)."""
+    rows, row, width = [], '', 0
+    for ch in line:
+        w = 2 if unicodedata.east_asian_width(ch) in ('W', 'F') else (0 if unicodedata.combining(ch) else 1)
+        if width + w > cols and row:
+            rows.append(row)
+            row, width = '', 0
+        row += ch
+        width += w
+    rows.append(row)
+    return rows
+
+
+def codex_frame(entry, cols=0, rows=0):
+    """sm screen for a native Codex: the conversation's tail drawn as a screen (SEOL 12/09), its only real screens being
+    the viewers' own. Shaped as peer-hold's snapshot: its own clear inside synchronized output, rows joined by CR LF.
+    Size: the last viewer's (holder STATUS), else 120x40."""
+    if cols < 40 or rows < 10:
+        st = holder_status(entry) if status(entry) == 'running' else {}
+        cols, rows = (st['cols'], st['rows']) if (st.get('cols') or 0) >= 40 and (st.get('rows') or 0) >= 10 else (120, 40)
+    text = conversation_tail(entry, rows)
+    if text is None:
+        why = read_error(entry)
+        text = '[' + (why or entry['name'] + ': no conversation yet') + ']'
+    lines = []
+    for line in text.splitlines():
+        lines += fit_cells(line, cols)
+    return ('\x1b[?2026h\x1b[H\x1b[2J' + '\r\n'.join(lines[-rows:]) + '\x1b[0m\x1b[?2026l').encode()
+
+
+def read_error(entry):
+    """The last error a native Codex host gave up with (SOCK.error, kept beside .exit)."""
+    try:
+        return Path(entry['hold']).with_suffix('.error').read_text(errors='replace').strip()
+    except OSError:
+        return ''
+
+
 def ask_holder(entry, kind, payload, reply, timeout=5):
     """One request on the holder socket ([type u8][len u32 BE][payload], hold/PROTOCOL.md); the reply's payload."""
     with socket.socket(socket.AF_UNIX) as sock:
@@ -1022,6 +1168,8 @@ def why_awake(entry, row, now, after):
         return name + ' matches awake_prefixes'  # e.g. lanes another program addresses by terminal, not by peer
     if not row or row['state'] != 'idle':
         return name + ' is ' + str((row or {}).get('state'))
+    if holder_busy(entry):
+        return name + ' has another thread working'
     if now - idle_since(entry, row) < after:
         return name + ' was active %d min ago' % ((now - idle_since(entry, row)) / 60)
     if not resumable(entry):
@@ -1308,6 +1456,8 @@ def upgrade(dry_run=False, engines=True):
             hold = 'peer does not list it (its state is unknown)'
         elif row['state'] != 'idle':
             hold = 'it is ' + str(row['state'])
+        elif holder_busy(entry):
+            hold = 'another of its threads is working'
         elif now - quiet_since(entry, row) < wait:
             hold = 'idle only %d min' % ((now - quiet_since(entry, row)) / 60)
         elif background_work(entry):
@@ -1485,6 +1635,12 @@ def refuse_keys(entry):
     """A native agy session has no terminal to type into, and no screen peer cannot reach."""
     if native(entry):
         raise ValueError(entry['name'] + ' is an agy session with no terminal: send it a message with peer say ' + entry['name'])
+    if codex_native(entry):
+        if not learn_session(entry).get('session'):
+            # No thread yet (spawned with no opening prompt): peer does not know it until its first message.
+            raise ValueError(entry['name'] + ' is a Codex session with no terminal and no conversation yet: open it (sm attach '
+                             + entry['name'] + ' or its pane), or start it again with an opening prompt')
+        raise ValueError(entry['name'] + ' is a Codex session with no terminal: send it a message with peer say ' + entry['name'])
 
 
 def keys(name, keys, wait=.8, lines=20):
@@ -1642,6 +1798,15 @@ def tail(name, lines=40, raw=False, screen=False):
         if not kept:
             raise ValueError(why + '; sm resume ' + name)
         return ('\n'.join(kept[-lines:]) + '\n[' + why + ']\n').encode()
+    if codex_native(entry) and not (raw and status(entry) == 'running'):
+        # No terminal of its own: the conversation, or what stands in its place (raw: the host's own output, below).
+        text = conversation_tail(entry, lines)
+        if text is not None:
+            return text.encode()
+        state = status(entry)
+        why = read_error(entry) if state != 'running' else ''
+        note = name + (': no conversation yet' if state == 'running' else ' is not running (' + state + ')')
+        return ((why + '\n' if why else '') + '[' + note + ']\n').encode()
     if not raw and not screen and entry.get('kind') in ('claude', 'codex'):
         text = conversation_tail(entry, lines)
         if text is not None:
@@ -1712,6 +1877,20 @@ def attach(name, passive=False, screen=True, rejoin=None):
             sys.stdout.flush()
         first = False
         entry = load(name)
+        if codex_native(entry):
+            ready = codex_ready(entry)
+            if not ready or not ready.get('socket'):
+                # Up but not ready past wait_ready's 15 s, or gone again: look again, without repeating at once.
+                misses += 1
+                time.sleep(min(5, .5 * misses))
+                continue
+            # The stock TUI draws on this terminal itself; peer-hold view keeps this screen counted as a viewer, ends the
+            # session on a quit, and comes back here (--rejoin) when the session or the TUI ends.
+            hold = str(BIN / 'peer-hold')
+            os.execv(hold, [hold, 'view', '--sock', entry['hold'], '--cwd', entry['cwd']]
+                     + [a for e in viewer_env(entry) for a in ('--env', e)]
+                     + ['--sm-session', str(BIN / 'sm-session'), '--name', name, '--rejoin', str(misses)]
+                     + (['--passive'] if passive else []) + ([] if screen else ['--no-screen']) + ['--'] + codex_viewer(ready))
         if native(entry):
             # The client draws the session itself and comes back here (--rejoin) when its connection ends.
             exe = agy_tui()
@@ -2020,6 +2199,8 @@ def view_state(name, every=None):
         return 'asleep' if entry.get('slept') else 'stopped'
     if entry.get('kind') == 'shell':
         return 'ready'
+    if codex_native(entry) and codex_ready(entry):
+        return 'ready'  # a screen can open now; a blank session has no thread, hence no peer row, until its first message
     row = peer_row(learn_session(entry, every), every)
     if row and (row.get('observed') or 0) >= (entry.get('started') or 0):
         return 'ready'
@@ -2097,6 +2278,8 @@ def last_screen(name):
     its current screen instead (SEOL 12/09: "sm screen은 지금 화면을 반환")."""
     try:
         entry = load(name)
+        if codex_native(entry):
+            return codex_frame(entry)
         if native(entry) and status(entry) == 'running':
             try:
                 return ask_holder(entry, T_SCREEN, b'', T_SCREEN_R)
@@ -2120,6 +2303,8 @@ def wait_ready(entry, timeout=None):
     end = time.monotonic() + timeout
     started = entry.get('started') or 0
     while time.monotonic() < end:
+        if codex_native(entry) and codex_ready(entry):
+            return True
         row = peer_row(learn_session(load(entry['name'])))
         if row and (row.get('observed') or 0) >= started:
             return True

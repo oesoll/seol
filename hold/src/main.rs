@@ -7,6 +7,8 @@
 //! receive one synchronized screen snapshot, never historical terminal commands.
 
 mod screen;
+mod headless;
+mod view;
 
 use std::collections::VecDeque;
 use std::ffi::CString;
@@ -25,6 +27,9 @@ const T_EXIT: u8 = 11; // holder → client: i32 exit code
 const T_STATUS_R: u8 = 12; // holder → client: status JSON
 const T_TAIL: u8 = 5; // client → holder: ask for the replay ring
 const T_TAIL_R: u8 = 13; // holder → client: ring bytes
+const T_SCREEN: u8 = 6;
+const T_SCREEN_R: u8 = 14;
+const T_QUIT: u8 = 16; // attached viewer → no-PTY holder: end its child
 // Lending the PTY (front ends on this machine): the borrower reads and writes the master itself, so keys and output
 // skip this process. The holder keeps its own copy of the master open, so the agent gets no hangup when the borrower
 // goes away (quit or crash), and reads again from then on. The borrower sends what it read back on a second
@@ -42,17 +47,20 @@ fn usage() -> ! {
     eprintln!(
         "peer-hold — keep an agent's terminal alive without a parent, attach to it from anywhere
 
-  peer-hold start --sock PATH [--cwd DIR] [--env K=V]... [--cols C --rows R] [--ring BYTES] -- CMD [ARGS...]
+  peer-hold start [--no-pty] --sock PATH [--cwd DIR] [--env K=V]... [--cols C --rows R] [--ring BYTES] -- CMD [ARGS...]
       Start CMD on a new PTY under a detached holder. Returns once the socket is live and
       prints {{\"holder\":PID,\"child\":PID,\"sock\":PATH}}. PATH.json describes it; PATH.exit
       holds the exit code after CMD ends. CMD sees PEER_HOLD_SOCK=PATH; front-end ids
       (FINE_TAB_ID, SM_PANE_ID, TMUX_PANE) are not inherited — pass them with --env.
+      --no-pty: give CMD /dev/null for stdin and keep stdout/stderr in the diagnostic ring.
   peer-hold attach --sock PATH [--detach-key] [--passive] [--rejoin N -- CMD [ARGS...]]
       Attach this terminal. Closing the terminal detaches; the agent keeps running.
       --rejoin: when the connection ends (or cannot be made), restore the terminal and exec
       CMD ARGS --rejoin N', N' = N+1 after a failed connect or a drop / non-zero exit within 1 s, else 0.
       The agent's size follows the viewer that last typed; --passive never sets it (side views).
       --detach-key: Ctrl-\\ detaches too (off by default so agents keep that key).
+  peer-hold view --sock PATH [--cwd DIR] [--env K=V]... --sm-session PATH --name NAME --rejoin N [--passive] [--no-screen] -- TUI [ARGS...]
+      Run a client of a no-PTY holder on the current terminal and rejoin through sm-session.
   peer-hold tail --sock PATH [--lines N] [--raw]
       Recent output without attaching. Default strips escape sequences into text lines,
       good for grepping errors or [REPORT]; this log can repeat TUI redraws.
@@ -77,6 +85,7 @@ fn main() {
     match cmd.as_str() {
         "start" => start(rest),
         "attach" => attach(rest),
+        "view" => view::run(rest),
         "status" => status(rest),
         "tail" => tail(rest),
         "screen" => saved_screen(rest),
@@ -99,10 +108,14 @@ struct Opts {
     env: Vec<(String, String)>,
     command: Vec<String>,
     rejoin: Option<u32>,
+    no_pty: bool,
+    sm_session: Option<String>,
+    name: Option<String>,
+    no_screen: bool,
 }
 
 fn parse(rest: &[String]) -> Opts {
-    let mut o = Opts { sock: None, file: None, cwd: None, cols: 120, rows: 40, ring: 1 << 20, detach_key: false, passive: false, lines: 40, raw: false, env: vec![], command: vec![], rejoin: None };
+    let mut o = Opts { sock: None, file: None, cwd: None, cols: 120, rows: 40, ring: 1 << 20, detach_key: false, passive: false, lines: 40, raw: false, env: vec![], command: vec![], rejoin: None, no_pty: false, sm_session: None, name: None, no_screen: false };
     let mut i = 0;
     let val = |i: usize| rest.get(i + 1).cloned().unwrap_or_else(|| usage());
     while i < rest.len() {
@@ -118,6 +131,10 @@ fn parse(rest: &[String]) -> Opts {
             "--lines" => { o.lines = val(i).parse().unwrap_or_else(|_| usage()); i += 2 }
             "--raw" => { o.raw = true; i += 1 }
             "--rejoin" => { o.rejoin = Some(val(i).parse().unwrap_or_else(|_| usage())); i += 2 }
+            "--no-pty" => { o.no_pty = true; i += 1 }
+            "--sm-session" => { o.sm_session = Some(val(i)); i += 2 }
+            "--name" => { o.name = Some(val(i)); i += 2 }
+            "--no-screen" => { o.no_screen = true; i += 1 }
             "--env" => {
                 let kv = val(i);
                 let (k, v) = kv.split_once('=').unwrap_or_else(|| usage());
@@ -242,9 +259,9 @@ fn json_str(s: &str) -> String {
 
 // Self-pipe for signals so poll() wakes on SIGCHLD / SIGWINCH.
 static mut SIG_PIPE_W: RawFd = -1;
-extern "C" fn on_signal(_: libc::c_int) {
+extern "C" fn on_signal(signal: libc::c_int) {
     unsafe {
-        let b = 1u8;
+        let b = signal as u8;
         libc::write(SIG_PIPE_W, &b as *const u8 as *const _, 1);
     }
 }
@@ -436,7 +453,7 @@ fn start(rest: &[String]) {
             let holder_pid = parts.next().unwrap_or("0");
             let child_pid = parts.next().unwrap_or("0");
             if child_pid == "0" {
-                die("could not start the command on a PTY");
+                die("could not start the command");
             }
             println!(
                 "{{\"holder\":{},\"child\":{},\"sock\":{}}}",
@@ -468,7 +485,14 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
     let mut master: RawFd = -1;
     let mut slave: RawFd = -1;
     let mut ws = libc::winsize { ws_row: o.rows, ws_col: o.cols, ws_xpixel: 0, ws_ypixel: 0 };
-    let ok = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) } == 0;
+    let ok = if o.no_pty {
+        let mut ends = [-1; 2];
+        let ok = unsafe { libc::pipe(ends.as_mut_ptr()) } == 0;
+        [master, slave] = ends;
+        ok
+    } else {
+        unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) == 0 }
+    };
     if !ok {
         unsafe { libc::write(ready_w, b"0 0".as_ptr() as *const _, 3) };
         std::process::exit(1);
@@ -495,8 +519,10 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
     if child == 0 {
         unsafe {
             libc::setsid();
-            libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
-            libc::dup2(slave, 0);
+            if !o.no_pty {
+                libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
+                libc::dup2(slave, 0);
+            }
             libc::dup2(slave, 1);
             libc::dup2(slave, 2);
             if slave > 2 { libc::close(slave); }
@@ -509,12 +535,8 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
         }
     }
     unsafe { libc::close(slave) };
-    let msg = format!("{} {}", std::process::id(), if child > 0 { child } else { 0 });
-    unsafe {
-        libc::write(ready_w, msg.as_ptr() as *const _, msg.len());
-        libc::close(ready_w);
-    }
     if child <= 0 {
+        unsafe { libc::write(ready_w, b"0 0".as_ptr() as *const _, 3) };
         std::process::exit(1);
     }
     set_nonblock(master);
@@ -522,7 +544,7 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
 
     let started = now_secs();
     let meta = format!(
-        "{{\"holder\":{},\"child\":{},\"sock\":{},\"cwd\":{},\"cmd\":[{}],\"env\":[{}],\"started\":{:.3},\"lends\":true}}\n",
+        "{{\"holder\":{},\"child\":{},\"sock\":{},\"cwd\":{},\"cmd\":[{}],\"env\":[{}],\"started\":{:.3},{}}}\n",
         std::process::id(),
         child,
         json_str(&sock.to_string_lossy()),
@@ -530,11 +552,20 @@ fn holder(o: Opts, sock: PathBuf, cwd: PathBuf, listener: UnixListener, c_args: 
         o.command.iter().map(|a| json_str(a)).collect::<Vec<_>>().join(","),
         // What --env set, so a restore after reboot can start the same session the same way.
         o.env.iter().map(|(k, v)| json_str(&format!("{k}={v}"))).collect::<Vec<_>>().join(","),
-        started
+        started,
+        if o.no_pty { "\"pty\":false" } else { "\"lends\":true" }
     );
     // "lends": this holder answers LEND (7). A borrower checks it first: an older holder ignores the frame and
     // would leave the borrower waiting for a reply that never comes.
     let _ = std::fs::write(sock.with_extension("json"), meta);
+    let msg = format!("{} {}", std::process::id(), child);
+    unsafe {
+        libc::write(ready_w, msg.as_ptr() as *const _, msg.len());
+        libc::close(ready_w);
+    }
+    if o.no_pty {
+        headless::hold(o, sock, cwd, listener, master, sig_r, child, started);
+    }
 
     let mut ring: VecDeque<u8> = VecDeque::with_capacity(o.ring.min(1 << 16));
     let mut screen = screen::Screen::new(o.cols, o.rows);
@@ -1198,7 +1229,10 @@ fn full_screen_text(sock: &Path) -> Option<Vec<String>> {
 fn tail(rest: &[String]) {
     let o = parse(rest);
     let sock = o.sock.clone().unwrap_or_else(|| usage());
-    if !o.raw {
+    // No-PTY mode never sends OUTPUT in response to the passive HELLO used by full_screen_text.
+    let no_pty = std::fs::read_to_string(sock.with_extension("json"))
+        .is_ok_and(|metadata| metadata.trim_end().ends_with(",\"pty\":false}"));
+    if !o.raw && !no_pty {
         if let Some(alt_lines) = full_screen_text(&sock) {
             let lines: Vec<String> = alt_lines.into_iter().filter(|l| !l.is_empty()).collect();
             let start = lines.len().saturating_sub(o.lines);

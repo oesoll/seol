@@ -25,10 +25,10 @@ def start(name, *cmd, extra=()):
 class Viewer:
     """`peer-hold attach` running on its own PTY, like a terminal pane."""
 
-    def __init__(self, sock, rows=24, cols=80, passive=False):
+    def __init__(self, sock, rows=24, cols=80, passive=False, args=None):
         pid, fd = pty.fork()
         if pid == 0:
-            os.execv(BIN, [BIN, 'attach', '--sock', sock] + (['--passive'] if passive else []))
+            os.execv(BIN, [BIN, *(args or ['attach', '--sock', sock] + (['--passive'] if passive else []))])
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
         self.pid, self.fd, self.buf = pid, fd, b''
 
@@ -54,13 +54,16 @@ class Viewer:
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
         os.kill(self.pid, signal.SIGWINCH)
 
-    def wait(self, timeout=4.0):
+    def wait(self, timeout=4.0, drain=True):
         end = time.time() + timeout
         while time.time() < end:
             pid, status = os.waitpid(self.pid, os.WNOHANG)
             if pid:
                 return os.waitstatus_to_exitcode(status)
-            self.read_until(b'\x00never', 0.05)
+            if drain:
+                self.read_until(b'\x00never', 0.05)
+            else:
+                time.sleep(.05)
         return None
 
     def close(self):
@@ -69,7 +72,8 @@ class Viewer:
             os.waitpid(self.pid, 0)
         except (ProcessLookupError, ChildProcessError):
             pass
-        os.close(self.fd)
+        if self.fd >= 0:
+            os.close(self.fd)
 
 
 def alive(pid):
@@ -387,6 +391,104 @@ def test_rejoin_counts_a_quick_failure_and_forgets_a_late_one():
     assert rejoined(sock, 1) == ['sm-session', 'attach', 'NAME', '--rejoin', '2']
     sock, _ = start('rj2', '/bin/sh', '-c', 'sleep 1.4; exit 4')
     assert rejoined(sock, 1) == ['sm-session', 'attach', 'NAME', '--rejoin', '0']
+
+
+def test_headless_holder_and_direct_view():
+    host = """
+import os, signal
+signal.signal(signal.SIGTERM, lambda *_: exit(0))
+assert not any(os.isatty(fd) for fd in [0, 1, 2])
+assert os.read(0, 1) == b''
+print('headless output', flush=True)
+while True: signal.pause()
+"""
+    sock, info = start('native', sys.executable, '-c', host, extra=('--no-pty',))
+    assert json.load(open(sock[:-5] + '.json'))['pty'] is False
+    end = time.monotonic() + 2
+    while True:
+        output = subprocess.check_output([BIN, 'tail', '--sock', sock], timeout=2)
+        if b'headless output' in output:
+            break
+        assert time.monotonic() < end, output
+        time.sleep(.02)
+    shim = os.path.join(TMP, 'reenter')
+    reentered = os.path.join(TMP, 'reenter.log')
+    with open(shim, 'w') as exe:
+        exe.write(f'#!{sys.executable}\nimport sys, termios\nfrom pathlib import Path\n'
+                  f'Path({reentered!r}).touch()\n'
+                  'assert termios.tcgetattr(0)[3] & termios.ICANON\n'
+                  'print("rejoined", *sys.argv[1:], flush=True)\n')
+    os.chmod(shim, 0o700)
+    tui = r"""
+import os, tty
+assert os.isatty(0) and os.tcgetpgrp(0) == os.getpgrp()
+assert os.environ['PEER_LAUNCHED'] == '1'
+assert os.path.samefile(os.getcwd(), os.environ['EXPECT_CWD'])
+tty.setraw(0)
+os.write(1, f'direct client {os.getpgrp()}\n'.encode())
+raise SystemExit(0 if os.read(0, 1) == b'q' else 3)
+"""
+    args = ['view', '--sock', sock, '--cwd', TMP, '--env', 'EXPECT_CWD=' + TMP,
+            '--sm-session', shim, '--name', 'native', '--rejoin', '2', '--no-screen',
+            '--', sys.executable, '-c', tui]
+    v = Viewer(sock, args=args)
+    try:
+        assert v.read_until('direct client') and v.read_until(b'\n'), v.buf
+        status = json.loads(subprocess.check_output([BIN, 'status', '--sock', sock]))
+        assert (status['viewers'], status['active']) == (1, 1), status
+        group = int(v.buf.split(b'direct client ')[1].splitlines()[0])
+        assert group != v.pid
+        os.killpg(group, signal.SIGHUP)  # Fine signals the foreground group only.
+        assert v.wait() == 0 and alive(info['child']) and b'rejoined' not in v.buf
+    finally:
+        v.close()
+    v = Viewer(sock, args=args)
+    try:
+        assert v.read_until('direct client'), v.buf
+        os.close(v.fd)  # Close the master without sending any explicit signal.
+        v.fd = -1
+        assert v.wait(drain=False) == 0
+        assert alive(info['child']) and not os.path.exists(reentered)
+    finally:
+        v.close()
+    v = Viewer(sock, args=args)
+    try:
+        assert v.read_until('direct client'), v.buf
+        v.write('q')
+        assert v.read_until('rejoined attach native --no-screen --rejoin 0'), v.buf
+        assert v.wait() == 0
+        assert open(sock[:-5] + '.exit').read().strip() == '0'
+        assert not os.path.exists(sock[:-5] + '.screen')
+    finally:
+        v.close()
+
+
+def test_killing_only_the_headless_host_reaps_its_app_server_group():
+    pid_file = os.path.join(TMP, 'server-pid')
+    host = """
+import signal, subprocess, sys
+from pathlib import Path
+server = subprocess.Popen(['sleep', '60'])
+Path(sys.argv[1]).write_text(str(server.pid))
+signal.pause()
+"""
+    sock, info = start('orphan', sys.executable, '-c', host, pid_file, extra=('--no-pty',))
+    end = time.monotonic() + 2
+    while not os.path.exists(pid_file) or not os.path.getsize(pid_file):
+        assert time.monotonic() < end
+        time.sleep(.02)
+    server = int(open(pid_file).read())
+    try:
+        os.kill(info['child'], signal.SIGKILL)
+        end = time.monotonic() + 3
+        exit_file = sock[:-5] + '.exit'
+        while not os.path.exists(exit_file) or alive(server):
+            assert time.monotonic() < end, 'app-server survived its headless host'
+            time.sleep(.02)
+        assert open(exit_file).read().strip() == '137'
+    finally:
+        if alive(server):
+            os.kill(server, signal.SIGKILL)
 
 
 def main():

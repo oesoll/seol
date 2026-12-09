@@ -186,6 +186,118 @@ class SmSessionTests(unittest.TestCase):
         self.assertEqual(sm.status(sm.load('ag')), 'running')
         self.assertTrue(log.exists())
 
+    # ---------- native Codex (agy-tui/design/codex-seam.md) ----------
+
+    def native_codex_entry(self, name='cx', thread='T1'):
+        """A native Codex entry as start_holder writes it, with the host's ready marker but no holder (status patched)."""
+        hold = self.temp / 'sm' / 'hold' / 'abcd.sock'
+        folder = hold.with_suffix('.d')
+        folder.mkdir(parents=True)
+        sm.write(folder / 'ready', dict(thread=thread, blank=not thread, socket=str(folder / 'codex.sock'),
+                                        viewer=['resume', thread] if thread else ['--dangerously-bypass-approvals-and-sandbox']))
+        entry = dict(name=name, kind='codex', host='test', cwd=str(self.work), hold=str(hold), session=thread, args=['-y'],
+                     env=['PEER_NAME=' + name, 'CODEX_HOME=' + str(self.temp / 'cxhome'), 'LANG=ko_KR.UTF-8'],
+                     driver='codex', started=time.time())
+        sm.write(sm.entry_path(name), entry)
+        return entry
+
+    def test_codex_goes_native_only_for_an_unattended_launch_the_host_takes(self):
+        host = self.temp / 'host'
+        host.write_text('#!/bin/sh\nfor a; do [ "$a" = fork ] && exit 1; done\nexit 0\n'); host.chmod(0o755)
+        usage = 'peer-hold start --no-pty --sock S -- CMD\npeer-hold view --sock S --sm-session PATH --name N -- TUI'
+        cmd = ['fake', 'codex', '-c', 'check_for_update_on_startup=false', '-y', '-m', 'gpt']
+        self.assertIsNone(sm.codex_host(cmd), 'tests without a stand-in host never go native')
+        with patch.dict(os.environ, SM_TEST_CODEX_HOST=str(host)):
+            with patch.object(sm, 'hold_usage', return_value=usage):
+                self.assertEqual(sm.codex_host(cmd), [str(host), 'codex', '--host'] + cmd[2:])
+                self.assertIsNone(sm.codex_host(cmd[:4] + ['-m', 'gpt']), '--ask: approvals need a screen')
+                self.assertIsNone(sm.codex_host(cmd + ['fork']), 'a launch the host does not take')
+                with patch.dict(os.environ, SM_CODEX_NATIVE='0'):
+                    self.assertIsNone(sm.codex_host(cmd))
+            with patch.object(sm, 'hold_usage', return_value='peer-hold start --sock S -- CMD'):
+                self.assertIsNone(sm.codex_host(cmd), 'a peer-hold without --no-pty and view')
+
+    def test_a_native_codex_session_shows_its_conversation_and_takes_no_keys(self):
+        entry = self.native_codex_entry()
+        convo = '› 로그인 버그 고쳐 줘\n' + '가' * 70 + '\n[working]\n'
+        with patch.object(sm, 'status', return_value='running'), patch.object(sm, 'holder_status', return_value={}), \
+                patch.object(sm, 'conversation_tail', return_value=convo):
+            self.assertEqual(sm.view_state('cx'), 'ready', 'ready on the host marker, before any peer row')
+            self.assertEqual(sm.tail('cx').decode(), convo)
+            frame = sm.last_screen('cx').decode()
+            start, end = '\x1b[?2026h\x1b[H\x1b[2J', '\x1b[0m\x1b[?2026l'
+            self.assertTrue(frame.startswith(start) and frame.endswith(end))
+            # 120 cells wide: a wide character takes two
+            self.assertEqual(frame[len(start):-len(end)].split('\r\n'), ['› 로그인 버그 고쳐 줘', '가' * 60, '가' * 10, '[working]'])
+            for call in (lambda: sm.keys('cx', ['Enter']), lambda: sm.input_bytes('cx', b'x')):
+                with self.assertRaisesRegex(ValueError, 'Codex session with no terminal: send it a message with peer say cx'):
+                    call()
+            # A screen runs the stock TUI through peer-hold view, with the session's Codex home, not its peer identity.
+            argv = []
+
+            class Exec(Exception):
+                pass
+
+            def execv(path, args):
+                argv.extend(args)
+                raise Exec
+
+            with patch.object(sm.os, 'execv', execv), patch.object(sm, 'wait_ready'):
+                with self.assertRaises(Exec):
+                    sm.attach('cx', screen=False)
+            folder = Path(entry['hold']).with_suffix('.d')
+            self.assertEqual(argv, [str(sm.BIN / 'peer-hold'), 'view', '--sock', entry['hold'], '--cwd', str(self.work),
+                                    '--env', 'CODEX_HOME=' + str(self.temp / 'cxhome'), '--env', 'LANG=ko_KR.UTF-8',
+                                    '--sm-session', str(sm.BIN / 'sm-session'), '--name', 'cx', '--rejoin', '0', '--no-screen',
+                                    '--', os.environ['SM_TEST_LAUNCHER'], 'codex-view', '-c', 'check_for_update_on_startup=false',
+                                    '--remote', 'unix://' + str(folder / 'codex.sock'), 'resume', 'T1'])
+            # The host moved the session to the thread a /new opened: sm's record follows.
+            ready = sm.read(folder / 'ready'); ready.update(thread='T2', viewer=['resume', 'T2']); sm.write(folder / 'ready', ready)
+            self.assertEqual(sm.learn_session(sm.load('cx'))['session'], 'T2')
+            self.assertEqual(sm.load('cx')['session'], 'T2')
+            # Another thread of the host still working keeps it awake.
+            with patch.object(sm, 'raw_peer_row', return_value={'holder_busy': True}):
+                self.assertEqual(sm.why_awake(sm.load('cx'), {'state': 'idle'}, time.time(), 60), 'cx has another thread working')
+
+    def test_an_ended_native_codex_says_why(self):
+        entry = self.native_codex_entry(thread=None)
+        Path(entry['hold']).with_suffix('.error').write_text('codex app-server exited: boom\n')
+        with patch.object(sm, 'status', return_value='ended'), patch.object(sm, 'conversation_tail', return_value=None):
+            self.assertEqual(sm.tail('cx').decode(), 'codex app-server exited: boom\n[cx is not running (ended)]\n')
+            self.assertEqual(sm.startup_failure('cx'), 'cx exited during startup: codex app-server exited: boom')
+            self.assertIn('codex app-server exited: boom', sm.last_screen('cx').decode())
+
+    def test_a_codex_conversation_is_looked_for_in_the_sessions_own_codex_home(self):
+        entry = self.native_codex_entry()
+        day = self.temp / 'cxhome' / 'sessions' / '2026' / '12' / '09'
+        day.mkdir(parents=True)
+        (day / 'rollout-2026-12-09T00-00-00-T1.jsonl').write_text('{"type":"response_item"}\n')
+        self.assertTrue(sm.resumable(entry))
+        self.assertFalse(sm.resumable(dict(entry, env=[])), 'not in the default home')
+
+    @unittest.skipUnless('--no-pty' in sm.hold_usage(), 'this peer-hold has no --no-pty yet')
+    def test_a_native_codex_holder_runs_the_host_with_no_pty(self):
+        os.environ['SM_TEST_CODEX_HOST'] = str(Path(__file__).resolve().parent / 'fake-codex-host')
+        with patch.object(sm, 'launcher', REAL_LAUNCHER):
+            sm.spawn('cx', 'codex', str(self.work), timeout=.3)
+        entry = sm.load('cx')
+        self.assertEqual(entry.get('driver'), 'codex')
+        self.assertEqual(sm.status(entry), 'running')
+        meta = sm.read(Path(entry['hold']).with_suffix('.json'))
+        self.assertTrue(sm.holds_socket(meta['holder'], entry['hold']))
+        for _ in range(50):
+            if sm.codex_ready(entry):
+                break
+            time.sleep(.1)
+        self.assertEqual(sm.view_state('cx'), 'ready')
+        self.assertEqual(sm.holder_status(entry).get('viewers'), 0)
+        with self.assertRaisesRegex(ValueError, 'no conversation yet: open it'):  # blank: peer does not know it yet
+            sm.keys('cx', ['Enter'])
+        sm.stop('cx')
+        self.assertEqual(sm.status(sm.load('cx')), 'ended')
+        self.assertFalse(Path(entry['hold']).with_suffix('.d').exists())
+        self.assertEqual(sm.view_state('cx'), 'stopped')
+
     def test_one_agent_per_name(self):
         first = self.spawn(args=['--model', 'm'])
         self.assertEqual(first['action'], 'spawned')

@@ -45,6 +45,7 @@ class InstallTo(unittest.TestCase):
         self.bin = self.home / '.smux' / 'bin'
         self.bin.mkdir(parents=True)
         (self.bin / '.peer-hold.tree').write_text(git('rev-parse', 'HEAD:hold') + '\n')
+        (self.bin / '.agy-tui.tree').write_text(git('rev-parse', 'HEAD:agy-tui') + '\n')
         self.env = dict(os.environ, HOME=str(self.home), PATH=str(self.tmp / 'bin') + ':' + os.environ['PATH'])
         pin = git('rev-parse', 'HEAD:peer')
         self.want = {}

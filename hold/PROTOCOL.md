@@ -10,8 +10,9 @@ One `peer-hold` per agent does that:
 
 ## Commands
 ```
-peer-hold start --sock PATH [--cwd DIR] [--env K=V]... [--cols C --rows R] [--ring BYTES] -- CMD...
+peer-hold start [--no-pty] --sock PATH [--cwd DIR] [--env K=V]... [--cols C --rows R] [--ring BYTES] -- CMD...
 peer-hold attach --sock PATH [--detach-key] [--passive] [--rejoin N -- CMD...]
+peer-hold view --sock PATH [--cwd DIR] [--env K=V]... --sm-session PATH --name NAME --rejoin N [--passive] [--no-screen] -- TUI...
 peer-hold status --sock PATH
 peer-hold tail --sock PATH [--lines N] [--raw]
 peer-hold screen --file PATH [--cols C --rows R]
@@ -24,6 +25,12 @@ peer-hold screen --file PATH [--cols C --rows R]
 - On exit, `.screen` is `PHSC` + version byte `1` + cols/rows (u16 BE) + a frozen ANSI snapshot. It includes the last PTY output and drops an unfinished escape or UTF-8 prefix. Do not print the file directly; read it with `peer-hold screen --file …`.
 - `screen` extracts a snapshot in the new format and converts an old raw ring file into a screen as it reads it. Old files carry no size, so they are read at 120×40 unless the options say otherwise. The original file is kept. `sm screen` and the last screen of a plain `sm attach` use this path too.
 
+### Headless sessions
+
+- `start --no-pty` gives the child `/dev/null` as stdin and drains its combined stdout/stderr into the diagnostic ring. The child keeps its own process session. When it exits, the holder stops any remaining members of that process group. The holder writes `"pty":false` in PATH.json and leaves screen rendering to the caller.
+- `view` starts a client directly on the caller's terminal and uses HELLO to count the viewer. It passes the terminal to the client's foreground process group without relaying bytes. `--cwd` and `--env` apply to the client, which also gets `PEER_LAUNCHED=1`.
+- Closing the pane detaches. A clean client exit with the holder alive requests quit. A failed client or an ended holder leads back to `sm-session attach NAME ... --rejoin N` after the shim reaps the client and restores the terminal. The same backoff rules apply as for `attach`.
+
 ## Socket messages (the same in stage 1 and stage 2)
 A message is `[type u8][len u32 big-endian][payload]`.
 
@@ -34,14 +41,19 @@ A message is `[type u8][len u32 big-endian][payload]`.
 | 3 RESIZE | front→holder | cols u16, rows u16 |
 | 4 STATUS | front→holder | none |
 | 5 TAIL | front→holder | none; asks for the diagnostic raw ring |
+| 6 SCREEN | front→holder | no-PTY holder replies with SCREEN (14) |
 | 10 OUTPUT | holder→front | the first frame is the screen snapshot, then live PTY bytes as they come |
 | 11 EXIT | holder→front | i32 exit code; the connection closes after it |
 | 12 STATUS | holder→front | JSON: holder, child, cols, rows, viewers, active, seen, ring, started, cwd |
 | 13 TAIL | holder→front | the diagnostic raw ring |
+| 14 SCREEN | holder→front | empty for a no-PTY holder |
 | 7 LEND | front→holder | cols u16, rows u16. Asks for the PTY master itself (same machine only) |
 | 15 LENT | holder→front | `ok` with the master fd attached (SCM_RIGHTS), followed by one OUTPUT (the current screen); or `busy` (already lent) |
 | 8 TEE | front→holder | none; on a second connection, after which everything sent is the raw output the borrower read |
 | 9 RETURN | front→holder | none; the borrower has stopped reading the master |
+| 16 QUIT | attached front→holder | empty; a no-PTY holder sends SIGTERM to its child |
+
+In no-PTY mode HELLO records whether a viewer is active or passive. STATUS reports the last active HELLO size when available. INPUT and RESIZE are ignored, LEND returns `busy`, and the holder has no OUTPUT or saved screen. TAIL reads the diagnostic ring directly.
 
 ### Lending the PTY
 A front end on the same machine can read and write the agent's PTY itself instead of through this process (LEND). Keys and output then skip the holder: a keystroke echo through the lent fd took 0.006 ms against 0.048 ms through the holder socket (`hold/tests/test_lend.py`).

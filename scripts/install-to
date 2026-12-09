@@ -7,8 +7,8 @@ For two machines where one holds the working checkout: a fix committed here reac
 without copying files by hand. A machine that only installs from GitHub updates with SETUP.md's "Updating" instead.
 
 What goes over: the files this commit has in bin/ and the pinned peer's bin/ (into ~/.smux/bin), hooks/ into
-HOST's install clone (~/.local/share/seol, where its hooks point), and peer-hold, rebuilt there with cargo when
-hold/ changed since the last time. Only committed content goes: uncommitted changes here stay here.
+HOST's install clone (~/.local/share/seol, where its hooks point), and peer-hold and agy-tui, rebuilt there with cargo
+when hold/ or agy-tui/ changed since the last time. Only committed content goes: uncommitted changes here stay here.
 
 A file is written only when its content differs. sm restarts an idle agent whose harness files are newer than the
 agent, so rewriting an unchanged file would restart them for nothing. A file on HOST whose content is not in this
@@ -35,6 +35,9 @@ PEER = ROOT / 'peer'
 BIN = '.smux/bin'
 HOOKS = '.local/share/seol/hooks'      # install.sh's clone on that machine (SEOL_HOME's default)
 STAMP = BIN + '/.peer-hold.tree'       # the hold/ tree peer-hold there was built from
+AGY_STAMP = BIN + '/.agy-tui.tree'     # the same for agy-tui (12/09: without it Arch's agy stayed on the text client)
+# Built on HOST with cargo: (plan key, folder, binary).
+BUILDS = (('hold', 'hold', 'peer-hold'), ('agy', 'agy-tui', 'agy-tui'))
 # A change to these may need new hook entries, which this does not write.
 HOOK_SETUP = {'peer_setup.py', 'install-attention-hooks.py', 'peer-hook', 'peer-agy-hook'}
 
@@ -54,11 +57,13 @@ def blob(path):
 
 def state():
     files = {p: [blob(p), os.access(p, os.X_OK)] if os.path.isfile(p) else None for p in plan['paths']}
-    try:
-        stamp = open(plan['stamp']).read().strip()
-    except OSError:
-        stamp = None
-    return dict(files=files, dirs={d: os.path.isdir(d) for d in plan['dirs']}, stamp=stamp)
+    stamps = {}
+    for key, where in plan.get('stamps', {'hold': plan['stamp']}).items():
+        try:
+            stamps[key] = open(where).read().strip()
+        except OSError:
+            stamps[key] = None
+    return dict(files=files, dirs={d: os.path.isdir(d) for d in plan['dirs']}, stamp=stamps.get('hold'), stamps=stamps)
 
 def put(src, dest, executable):
     tmp = os.path.join(os.path.dirname(dest), '.' + os.path.basename(dest) + '.seol-new')
@@ -77,20 +82,22 @@ def apply():
         else:
             os.chmod(dest, 0o755 if item['exec'] else 0o644)
         out['done'].append(dest)
-    if plan.get('hold'):
-        src = os.path.join(here, 'hold')
+    for key, folder, binary in (('hold', 'hold', 'peer-hold'), ('agy', 'agy-tui', 'agy-tui')):
+        if not plan.get(key):
+            continue
+        src = os.path.join(here, folder)
         cargo = shutil.which('cargo') or os.path.expanduser('~/.cargo/bin/cargo')
         build = subprocess.run([cargo, 'build', '--release', '--quiet'], cwd=src, capture_output=True, text=True)
         if build.returncode:
-            out['skipped'].append(['peer-hold', 'cargo build failed: ' + (build.stderr.strip().splitlines() or ['?'])[-1]])
-            return
-        built = os.path.join(src, 'target/release/peer-hold')
-        dest = os.path.join(plan['bin'], 'peer-hold')
+            out['skipped'].append([binary, 'cargo build failed: ' + (build.stderr.strip().splitlines() or ['?'])[-1]])
+            continue
+        built = os.path.join(src, 'target/release', binary)
+        dest = os.path.join(plan['bin'], binary)
         if blob(built) != blob(dest):
             put(built, dest, True)
             out['done'].append(dest)
-        with open(plan['stamp'], 'w') as f:
-            f.write(plan['hold'] + '\n')
+        with open(plan.get('stamps', {}).get(key) or plan['stamp'], 'w') as f:
+            f.write(plan[key] + '\n')
 
 out = dict(done=[], skipped=[])
 try:
@@ -147,20 +154,22 @@ def main():
 
     head = git(ROOT, 'rev-parse', 'HEAD')
     pin = git(ROOT, 'rev-parse', 'HEAD:peer')
-    hold = git(ROOT, 'rev-parse', 'HEAD:hold')
+    trees = {key: git(ROOT, 'rev-parse', 'HEAD:' + folder) for key, folder, _ in BUILDS}
+    hold = trees['hold']
     # Destination → (repo, blob, executable). peer's bin/ goes in after seol's, as install.sh does.
     want = {}
     for repo, commit, folder, dest in ((ROOT, head, 'bin', BIN), (PEER, pin, 'bin', BIN), (ROOT, head, 'hooks', HOOKS)):
         for name, (sha, executable) in tree(repo, commit, folder).items():
             want[dest + '/' + name] = (repo, sha, executable)
-    local = git(ROOT, 'status', '--porcelain', '--', 'bin', 'hooks', 'hold', 'peer', data=True).decode().rstrip()
+    local = git(ROOT, 'status', '--porcelain', '--', 'bin', 'hooks', 'hold', 'agy-tui', 'peer', data=True).decode().rstrip()
     if local:
         print('not shipped (uncommitted here):\n' + '\n'.join('  ' + l for l in local.splitlines()))
 
     with tempfile.TemporaryDirectory(prefix='seol-install-') as tmp:
         stage = Path(tmp) / 'stage'
         stage.mkdir()
-        probe = dict(mode='probe', paths=sorted(want), dirs=[BIN, HOOKS], stamp=STAMP, bin=BIN)
+        probe = dict(mode='probe', paths=sorted(want), dirs=[BIN, HOOKS], stamp=STAMP, stamps=dict(hold=STAMP, agy=AGY_STAMP),
+                     bin=BIN)
         there = run_remote(a.host, stage, probe)['state']
         writes, kept, hook_setup = [], [], set()
         for dest, (repo, sha, executable) in sorted(want.items()):
@@ -178,32 +187,33 @@ def main():
                                why='update' if have else 'new', repo=repo, sha=sha))
             if os.path.basename(dest) in HOOK_SETUP:
                 hook_setup.add(os.path.basename(dest))
-        build_hold = there['stamp'] != hold
+        stamps = there.get('stamps') or {'hold': there['stamp']}
+        build = [(key, folder, binary) for key, folder, binary in BUILDS if stamps.get(key) != trees[key]]
 
         print('%s → %s (seol %s, peer %s)' % (Path(ROOT).name, a.host, head[:7], pin[:7]))
         for w in writes:
             print('  %-6s %s' % (w['why'], w['dest']))
-        if build_hold:
-            print('  build  peer-hold (hold %s, was %s)' % (hold[:7], (there['stamp'] or 'unknown')[:7]))
+        for key, folder, binary in build:
+            print('  build  %s (%s %s, was %s)' % (binary, folder, trees[key][:7], (stamps.get(key) or 'unknown')[:7]))
         for dest in kept:
             print('  kept   %s: its content is not in this commit\'s history (uncommitted or newer work there?); '
                   '--force replaces it' % dest)
-        if not writes and not build_hold:
+        if not writes and not build:
             print('  up to date')
-        if a.dry_run or (not writes and not build_hold):
+        if a.dry_run or (not writes and not build):
             return 1 if kept else 0
 
         for i, w in enumerate(writes):
             if w['why'] != 'mode':
                 (stage / str(i)).write_bytes(git(w.pop('repo'), 'cat-file', 'blob', w.pop('sha'), data=True))
                 w['src'] = str(i)
-        plan = dict(probe, mode='apply', write=writes, hold=hold if build_hold else None)
-        if build_hold:
-            archive = subprocess.run(['git', '-C', str(ROOT), 'archive', '--format=tar', head, 'hold'],
+        plan = dict(probe, mode='apply', write=writes, **{key: trees[key] if any(b[0] == key for b in build) else None
+                                                           for key, _, _ in BUILDS})
+        if build:
+            archive = subprocess.run(['git', '-C', str(ROOT), 'archive', '--format=tar', head] + [b[1] for b in build],
                                      check=True, capture_output=True).stdout
             subprocess.run(['tar', '-x', '-C', str(stage)], input=archive, check=True)
-        if build_hold:
-            print('  building peer-hold on %s…' % a.host)
+            print('  building %s on %s…' % (' and '.join(b[2] for b in build), a.host))
         result = run_remote(a.host, stage, plan)
 
     for dest in result['done']:

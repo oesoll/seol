@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+"""Stand-in for `peer-session codex --host` in tests: takes every launch but one with `fork`, publishes the ready marker
+a native Codex host writes (<stem>.d/ready), and runs until sm ends it, as the host does with its app-server."""
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import sys
+import time
+
+args = sys.argv[1:]
+if args[:1] == ['codex']:
+    args = args[1:]
+if args[:1] == ['--host']:
+    args = args[1:]
+if args[:1] == ['--check']:
+    sys.exit(1 if 'fork' in args else 0)
+folder = Path(os.environ['PEER_HOLD_SOCK']).with_suffix('.d')
+folder.mkdir(mode=0o700, exist_ok=True)
+thread = next((args[i + 1] for i, a in enumerate(args[:-1]) if a in ('-ry', 'resume')), None)
+ready = dict(thread=thread, blank=thread is None, socket=str(folder / 'codex.sock'),
+             viewer=['resume', thread] if thread else ['--dangerously-bypass-approvals-and-sandbox'])
+(folder / 'ready.tmp').write_text(json.dumps(ready))
+os.replace(folder / 'ready.tmp', folder / 'ready')
+print('host', *args, flush=True)
+
+
+def end(*_):
+    shutil.rmtree(folder, ignore_errors=True)
+    sys.exit(0)
+
+
+signal.signal(signal.SIGTERM, end)
+signal.signal(signal.SIGHUP, end)
+while True:
+    time.sleep(60)
