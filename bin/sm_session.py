@@ -64,6 +64,9 @@ def name_lock(name):
         yield
 
 
+SHELL_DROPS = ('PEER_NAME', 'PEER_HOLD_SOCK', 'PEER_PARENT', 'PEER_VISIBLE')
+
+
 # A Codex that sm starts has nobody at its screen for Codex's "Update available" picker, and the picker held a new agent
 # before it registered with peer, so messages to it failed with "peer not found" (12/07 sm feedback). Updating Codex is
 # the user's call, not something an agent should answer for them.
@@ -74,9 +77,17 @@ def launcher(kind, args):
     test = os.environ.get('SM_TEST_LAUNCHER')  # tests: a stand-in agent, also for viewers in child processes
     if test:
         return [test, kind] + list(args)
-    if kind == 'shell':
+    if kind in ('shell', 'pane-shell'):
         # A shell pane (dev server, logs): held like an agent so it survives the app, no engine session.
-        return [os.environ.get('SHELL') or '/bin/sh', '-l'] + list(args)
+        # Without the shell's own sm identity: the holder hands it PEER_NAME and PEER_HOLD_SOCK, and an agent started
+        # in it (ccv, agy) took the shell's name for its own, that holder being its ancestor (peer_core.
+        # drop_inherited_identity; 12/06). SM_PANE_ID and SM_WORKSPACE stay: they place such an agent in its pane, as
+        # the app's own shell panes do.
+        drop = ['/usr/bin/env'] + [a for k in SHELL_DROPS for a in ('-u', k)]
+        shell = os.environ.get('SHELL') or '/bin/sh'
+        if kind == 'pane-shell':
+            return drop + pane_shell_command(shell) + list(args)
+        return drop + [shell, '-l'] + list(args)
     return [peer_core.python(), str(BIN / 'peer-session'), kind] + (CODEX_QUIET if kind == 'codex' else []) + list(args)
 
 
@@ -108,7 +119,8 @@ def holds_socket(pid, sock):
                               timeout=2).stdout
     except (OSError, subprocess.SubprocessError):
         return True  # it exists and ps would not say what it is: do not start a second one over it
-    return 'peer-hold' in args and sock in args
+    # agy-tui serve holds a native agy session (driver 'agy') with the same socket contract.
+    return ('peer-hold' in args or 'agy-tui serve' in args) and sock in args
 
 
 def in_tmux(entry):
@@ -352,11 +364,20 @@ def start_holder(entry, command):
     # ~/bin and no `fine` CLI (11/18 sm feedback). It joins the user's PATH like every other.
     env = [('PATH=' + merged_path(e[5:])) if e.startswith('PATH=') else e for e in entry.get('env', [])]
     started = time.time()  # An engine can register before peer-hold's start command returns.
-    result = subprocess.run(scope_prefix(sock) + [str(BIN / 'peer-hold'), 'start', '--sock', str(sock), '--cwd', entry['cwd']]
-                            + [a for e in env for a in ('--env', e)] + ['--'] + command,
-                            capture_output=True, text=True, timeout=15, env=env_vars)
+    serve = agy_serve() if entry.get('kind') == 'agy' and 'agy' in command else None
+    if serve:
+        # Native agy: agy-tui serve holds the conversation itself, no PTY (agy-tui/design/seam.md). It takes the
+        # arguments peer-session's agy client would have had.
+        holder = [serve, 'serve', '--sock', str(sock), '--cwd', entry['cwd']] + [a for e in env for a in ('--env', e)] \
+            + ['--'] + command[command.index('agy') + 1:]
+        entry['driver'] = 'agy'
+    else:
+        holder = [str(BIN / 'peer-hold'), 'start', '--sock', str(sock), '--cwd', entry['cwd']] \
+            + [a for e in env for a in ('--env', e)] + ['--'] + command
+        entry.pop('driver', None)
+    result = subprocess.run(scope_prefix(sock) + holder, capture_output=True, text=True, timeout=15, env=env_vars)
     if result.returncode:
-        raise ValueError(result.stderr.strip() or 'peer-hold did not start')
+        raise ValueError(result.stderr.strip() or Path(holder[0]).name + ' did not start')
     entry['started'] = started
     write(entry_path(entry['name']), entry)
     return json.loads(result.stdout)
@@ -444,7 +465,7 @@ WORKER_ENV = {'claude': (ADVISOR_OFF,)}
 
 
 def spawn(name, kind, cwd, pane=None, visible=False, env=(), args=(), parent=None, fresh=False, timeout=30, ask=False,
-          worker=False, *, create_only=False):
+          worker=False, *, create_only=False, marks=None):
     peer_core.valid_name(name)
     args = unattended(kind, args, ask)
     if kind not in SPAWN_KINDS:
@@ -488,12 +509,13 @@ def spawn(name, kind, cwd, pane=None, visible=False, env=(), args=(), parent=Non
         full_env += list(env)
         entry = dict(name=name, kind=kind, host=peer_core.host(), cwd=cwd, hold=hold, session=None, args=list(args),
                      env=full_env, pane=pane, visible=bool(pane or visible), parent=parent, created=time.time())
+        entry.update(marks or {})  # pane_shell / shell_pane: see "shell panes" below
         if not pane and os.environ.get('SM_WORKSPACE'):
             # Spawned from an agent in an sm pane: it belongs to the spawner's workspace (sm show puts it there), even
             # when another workspace's folder also holds its cwd (11/16: a successor from lopin landed in harness).
             entry['from_ws'] = os.environ['SM_WORKSPACE']
         write(entry_path(name), entry)
-        start_holder(entry, launcher(kind, args))
+        start_holder(entry, launcher('pane-shell' if entry.get('pane_shell') else kind, args))
         if kind == 'shell':
             # A command that cannot start (exit 126, a missing file) ends at once, and `spawned` sent the agent to
             # look for output that never came (11/07 sm feedback). A short look catches that; a real shell runs on,
@@ -542,7 +564,8 @@ def _resume(entry, timeout=30, args=()):
     if status(entry) == 'tmux':
         return result(entry, 'in-tmux', peer_row(entry))
     if entry['kind'] == 'shell':
-        start_holder(entry, launcher('shell', entry.get('args', [])))  # a shell has no history to resume: start it again
+        # a shell has no history to resume: start it again
+        start_holder(entry, launcher('pane-shell' if entry.get('pane_shell') else 'shell', entry.get('args', [])))
         return result(entry, 'resumed')
     explicit_resume = any(a in RESUME_FLAGS for a in args) or (entry['kind'] == 'agy' and
                       any(a == '--conversation' or a.startswith('--conversation=') for a in args))
@@ -839,6 +862,75 @@ def holder_status(entry):
             return json.loads(buf)
     except (OSError, ValueError):
         return {}
+
+
+# ---------- native agy (agy-tui serve) ----------
+# An agy session can run without a PTY: `agy-tui serve` holds the conversation and keeps peer-hold's socket and file
+# contract (SOCK.json, .exit, .screen, STATUS), so status, sleep, restore and stop read it as they read peer-hold.
+# entry['driver'] == 'agy' marks such a session; tail, screen and attach ask serve instead (agy-tui/design/seam.md).
+T_TAIL, T_TAIL_R, T_SCREEN, T_SCREEN_R = 5, 13, 6, 14
+
+
+def agy_tui():
+    return os.environ.get('SM_TEST_AGY_TUI') or str(BIN / 'agy-tui')
+
+
+def sm_setting(key, default=True):
+    """A switch in ~/.smux/sm.json, where an app-started sm-session (Fine, the sm app) reads it too, unlike an env var."""
+    try:
+        value = json.loads((Path.home() / '.smux' / 'sm.json').read_text()).get(key, default)
+    except (OSError, ValueError, AttributeError):
+        return default
+    return value if isinstance(value, bool) else default
+
+
+def agy_serve():
+    """agy-tui when it can hold a session itself, else None (agy then runs under peer-hold as before).
+    `serve --check`: an older agy-tui rejects the flag. Off: sm.json {"agy_native": false} or SM_AGY_NATIVE=0."""
+    if os.environ.get('SM_AGY_NATIVE') == '0' or not sm_setting('agy_native') \
+            or (os.environ.get('SM_TEST_LAUNCHER') and not os.environ.get('SM_TEST_AGY_TUI')):
+        return None
+    exe = agy_tui()
+    try:
+        return exe if subprocess.run([exe, 'serve', '--check'], capture_output=True, timeout=5).returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def native(entry):
+    return entry.get('driver') == 'agy'
+
+
+def hold_rejoins():
+    """Whether this peer-hold's attach can exec back into `sm-session attach --rejoin N` when it ends (12/09). An older one
+    stays a child of attach's loop: exec'd, it would end the view at its first disconnect. Off: sm.json
+    {"attach_exec": false} keeps the loop."""
+    if not sm_setting('attach_exec'):
+        return False
+    try:
+        out = subprocess.run([str(BIN / 'peer-hold')], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return '--rejoin N' in out.stdout + out.stderr
+
+
+def ask_holder(entry, kind, payload, reply, timeout=5):
+    """One request on the holder socket ([type u8][len u32 BE][payload], hold/PROTOCOL.md); the reply's payload."""
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(timeout)
+        sock.connect(entry['hold'])
+        sock.sendall(bytes([kind]) + len(payload).to_bytes(4, 'big') + payload)
+        buf = b''
+        while True:
+            while len(buf) >= 5 and len(buf) >= 5 + int.from_bytes(buf[1:5], 'big'):
+                size = int.from_bytes(buf[1:5], 'big')
+                if buf[0] == reply:
+                    return buf[5:5 + size]
+                buf = buf[5 + size:]
+            chunk = sock.recv(65536)
+            if not chunk:
+                raise ValueError(entry['name'] + ' closed the connection without a reply')
+            buf += chunk
 
 
 def looked_at(entry):
@@ -1264,7 +1356,7 @@ def ls(name=None):
             snapshot.append(peer_core.sessions())
         return snapshot[0]
     if name is None:
-        selected = entries()
+        selected = [e for e in entries() if not e.get('pane_shell')]  # a pane's own shell is the pane, not a session to list
     else:
         entry = read(entry_path(peer_core.valid_name(name)))
         selected = [entry] if entry else []
@@ -1322,7 +1414,8 @@ def restore(again=False):
         stamp.write_text(str(boot))
     done, left = [], 0
     for entry in entries():
-        if entry.get('host') != peer_core.host() or status(entry) != 'dead':
+        # A pane's own shell starts again when its pane is next shown (attach): no shell per pane at every boot.
+        if entry.get('host') != peer_core.host() or entry.get('pane_shell') or status(entry) != 'dead':
             continue
         if entry.get('slept') or not (entry.get('hold') and Path(entry['hold']).with_suffix('.json').exists()):
             left += 1
@@ -1379,6 +1472,7 @@ def input_bytes(name, data):
     if not data:
         return
     entry = load(name)
+    refuse_keys(entry)
     if status(entry) != 'running':
         raise ValueError(name + ' is not running (' + status(entry) + '); sm resume ' + name)
     with socket.socket(socket.AF_UNIX) as sock:
@@ -1387,11 +1481,18 @@ def input_bytes(name, data):
         sock.sendall(bytes([2]) + len(data).to_bytes(4, 'big') + data)
 
 
+def refuse_keys(entry):
+    """A native agy session has no terminal to type into, and no screen peer cannot reach."""
+    if native(entry):
+        raise ValueError(entry['name'] + ' is an agy session with no terminal: send it a message with peer say ' + entry['name'])
+
+
 def keys(name, keys, wait=.8, lines=20):
     """Type into NAME's terminal, then return its screen. For an agent you started that is stuck on a screen peer
     cannot reach (a first-run question, before its first prompt). Read it first (sm tail): a choice that is
     the user's to make is not yours to answer."""
     entry = load(name)
+    refuse_keys(entry)
     if status(entry) != 'running':
         raise ValueError(name + ' is not running (' + status(entry) + '); sm resume ' + name)
     # One key or text at a time. A TUI takes a burst of input as a paste, and an Enter inside a paste is a newline:
@@ -1406,11 +1507,145 @@ def keys(name, keys, wait=.8, lines=20):
             sock.connect(entry['hold'])
             sock.sendall(bytes([2]) + len(data).to_bytes(4, 'big') + data)  # INPUT (hold/PROTOCOL.md); no HELLO: size stays
     time.sleep(wait)
-    return tail(name, lines)
+    return tail(name, lines, screen=True)
 
 
-def tail(name, lines=40, raw=False):
+def conversation_tail(entry, lines):
+    """The conversation's last messages as text, from the engine's own history (SEOL 12/09: "tail은 말 그대로 해당
+    대화의 tail만"): what was asked, what it answered, one line per tool call, and [working] while a turn runs. None
+    before there is one (an agent at a first-run screen has no history yet): the caller shows the screen then."""
+    try:
+        row = raw_peer_row(learn_session(entry))
+    except (ValueError, OSError):
+        return None
+    if not row or not row.get('transcript'):
+        return None
+    import peer_history  # beside this file once installed, as peer_core is
+    try:
+        records = list(peer_history.newest_records(peer_history.history_file(row), 1 << 20))[::-1]
+    except (ValueError, OSError):
+        return None
+    items = claude_items(records) if entry.get('kind') == 'claude' else codex_items(records)
+    if not items:
+        return None
+    busy = ['[%s]' % row['state']] if row.get('state') in BUSY_STATES else []
+    text = '\n'.join(items).strip('\n').splitlines()[-max(1, int(lines) - len(busy)):]
+    return '\n'.join(text + busy) + '\n'
+
+
+def one_line(value, width=100):
+    text = ' '.join(str(value or '').split())
+    return text if len(text) <= width else text[:width - 1] + '…'
+
+
+def tool_arg(value):
+    """The argument that says what a tool call does: its command, file, pattern…"""
+    if isinstance(value, dict):
+        for key in ('command', 'cmd', 'file_path', 'path', 'pattern', 'url', 'query', 'description', 'prompt', 'skill', 'code'):
+            if isinstance(value.get(key), str):
+                return one_line(value[key])
+        return one_line(next((v for v in value.values() if isinstance(v, str)), ''))
+    return one_line(value)
+
+
+# What Claude Code files as a user message but nobody typed: slash-command plumbing, reminders, hook output.
+NOT_TYPED = ('<command-', '<local-command', '<system-reminder', '<bash-', '<task-notification', '<user-prompt-submit-hook')
+
+
+def claude_items(records):
+    out = []
+    for record in records:
+        kind = record.get('type')
+        if kind not in ('user', 'assistant') or record.get('isSidechain') or record.get('isMeta'):
+            continue
+        content = (record.get('message') or {}).get('content')
+        blocks = [{'type': 'text', 'text': content}] if isinstance(content, str) else (content or [])
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            if block.get('type') == 'text' and (block.get('text') or '').strip():
+                text = block['text'].strip()
+                if kind == 'assistant':
+                    out.append(text)
+                elif not text.startswith(NOT_TYPED):
+                    out += ['', '› ' + text]
+            elif block.get('type') == 'tool_use':
+                out.append('⏺ %s(%s)' % (block.get('name'), tool_arg(block.get('input'))))
+            elif block.get('type') == 'tool_result' and block.get('is_error'):
+                result = block.get('content')
+                if isinstance(result, list):
+                    result = ' '.join(b.get('text', '') for b in result if isinstance(b, dict))
+                out.append('  ⎿ error: ' + one_line(result))
+    return out
+
+
+def codex_items(records):
+    """Codex's turn items (item_started/item_completed, by id) when the rollout has them, else its response items."""
+    items = {}
+    for record in records:
+        payload = record.get('payload') or {}
+        if record.get('type') == 'event_msg' and payload.get('type') in ('item_started', 'item_completed') \
+                and isinstance(payload.get('item'), dict):
+            item = payload['item']
+            items[item.get('id') or len(items)] = dict(item, done=payload['type'] == 'item_completed')
+    out = []
+    for item in items.values():
+        kind = item.get('type')
+        text = ' '.join(c.get('text', '') for c in item.get('content') or [] if isinstance(c, dict)).strip()
+        if kind == 'UserMessage' and text:
+            out += ['', '› ' + text]
+        elif kind == 'AgentMessage' and text:
+            out.append(text)
+        elif kind == 'CommandExecution':
+            command = item.get('command')
+            command = command[-1] if isinstance(command, list) and command else command
+            status = '' if item['done'] and item.get('status') in (None, 'completed') else ' (%s)' % (item.get('status') if item['done'] else 'running')
+            out.append('⏺ $ %s%s' % (one_line(command), status))
+        elif kind and kind not in ('Reasoning', 'UserMessage', 'AgentMessage'):
+            out.append('⏺ %s%s' % (kind, '' if item['done'] else ' (running)'))
+    if items:
+        return out
+    for record in records:
+        payload = record.get('payload') or {}
+        if record.get('type') != 'response_item':
+            continue
+        if payload.get('type') == 'message' and payload.get('role') in ('user', 'assistant'):
+            text = ' '.join(c.get('text', '') for c in payload.get('content') or [] if isinstance(c, dict)).strip()
+            if not text or (payload['role'] == 'user' and text.startswith(('<', '# AGENTS.md'))):
+                continue  # what Codex injects as the user: instructions, environment context
+            out += ['', '› ' + text] if payload['role'] == 'user' else [text]
+        elif payload.get('type') in ('function_call', 'custom_tool_call'):
+            out.append('⏺ %s(%s)' % (payload.get('name'), one_line(payload.get('arguments') or payload.get('input'))))
+    return out
+
+
+def tail(name, lines=40, raw=False, screen=False):
+    """The conversation's tail; `screen` (and `raw`) give the terminal's instead: what is on it now as text, for an
+    agent at a first-run screen or a menu (sm keys returns this)."""
     entry = load(name)
+    if native(entry) and status(entry) == 'running':
+        # The conversation itself, as text: serve keeps it (SEOL 12/09: "tail은 말 그대로 해당 대화의 tail만"); --screen is
+        # the screen serve draws now. Once it has ended, the screen it left says why, as for any session below.
+        if screen or raw:
+            return ('\n'.join(screen_lines(name)[-lines:]) + '\n').encode()
+        try:
+            return ask_holder(entry, T_TAIL, max(1, int(lines)).to_bytes(4, 'big'), T_TAIL_R)
+        except OSError as error:
+            raise ValueError(name + ': ' + str(error))
+    if native(entry):
+        try:
+            code = Path(entry['hold']).with_suffix('.exit').read_text().strip()
+        except OSError:
+            code = ''
+        why = name + (' has ended (exit ' + code + ')' if code else ' is not running (' + status(entry) + ')')
+        kept = screen_lines(name)
+        if not kept:
+            raise ValueError(why + '; sm resume ' + name)
+        return ('\n'.join(kept[-lines:]) + '\n[' + why + ']\n').encode()
+    if not raw and not screen and entry.get('kind') in ('claude', 'codex'):
+        text = conversation_tail(entry, lines)
+        if text is not None:
+            return text.encode()
     out = subprocess.run([str(BIN / 'peer-hold'), 'tail', '--sock', entry['hold'], '--lines', str(lines)] + (['--raw'] if raw else []),
                          capture_output=True, timeout=5)
     if out.returncode:
@@ -1424,15 +1659,21 @@ def tail(name, lines=40, raw=False):
     return out.stdout
 
 
-def attach(name, passive=False, screen=True):
+def attach(name, passive=False, screen=True, rejoin=None):
     """Become a viewer of NAME, and stay one: the pane is the session's place, not one process's.
 
     Being looked at turns it on: opening a pane
     resumes a session that is asleep, stopped or dead, showing its last screen until it repaints. If it ends
     while shown, a sleep or a crash brings it straight back, but a deliberate `sm stop` (to save quota) is
-    respected: it waits for a key here, or for something else to start it."""
-    first = True
-    misses = 0
+    respected: it waits for a key here, or for something else to start it.
+
+    rejoin: a viewer that ended (`agy-tui attach`) came back through exec, so no Python stays resident while it shows
+    the session. It enters as a later pass, not the first (a first pass resumes anything, which would undo a stop or a
+    quit), carrying the count of viewers that failed at once."""
+    first = rejoin is None
+    misses = rejoin or 0
+    if misses:
+        time.sleep(min(5, .5 * misses))
     while True:
         with name_lock(name):
             entry = load(name)
@@ -1456,6 +1697,10 @@ def attach(name, passive=False, screen=True):
             # in order; typed into a half-started TUI they would be lost or echoed raw.
             wait_ready(load(name))
         if state != 'running':
+            if entry.get('kind') == 'shell' and screen:
+                # The shell was ended (exit) or stopped: it stays this pane's shell, and a key starts a new one.
+                sys.stdout.write('\r\n[셸이 끝났습니다 · 아무 키나 누르면 새 셸]\r\n')
+                sys.stdout.flush()
             if not wait_for_use(name):
                 sys.exit(0)
             with name_lock(name):
@@ -1466,6 +1711,18 @@ def attach(name, passive=False, screen=True):
             sys.stdout.buffer.write(b'\x1b[H\x1b[2J')  # the agent repaints its own screen
             sys.stdout.flush()
         first = False
+        entry = load(name)
+        if native(entry):
+            # The client draws the session itself and comes back here (--rejoin) when its connection ends.
+            exe = agy_tui()
+            os.execv(exe, [exe, 'attach', '--sock', entry['hold'], '--name', name, '--sm-session', str(BIN / 'sm-session'),
+                           '--rejoin', str(misses)] + (['--passive'] if passive else []) + ([] if screen else ['--no-screen']))
+        if hold_rejoins():
+            # The same for peer-hold: no Python (~9 MB) stays behind each open view.
+            hold = str(BIN / 'peer-hold')
+            os.execv(hold, [hold, 'attach', '--sock', entry['hold']] + (['--passive'] if passive else [])
+                     + ['--rejoin', str(misses), '--', str(BIN / 'sm-session'), 'attach', name]
+                     + (['--passive'] if passive else []) + ([] if screen else ['--no-screen']))
         began = time.monotonic()
         code = subprocess.run([str(BIN / 'peer-hold'), 'attach', '--sock', entry['hold']] + (['--passive'] if passive else []),
                               stderr=subprocess.DEVNULL if misses else None).returncode
@@ -1476,6 +1733,274 @@ def attach(name, passive=False, screen=True):
             time.sleep(min(5, .5 * misses))
         else:
             misses = 0
+
+
+# ---------- shell panes ----------
+#
+# Every unbound shell pane of a layout ({session: None, shell: True}) has a shell session of its own, sh-<pane id>, made
+# the first time a screen attaches to the pane (`attach --pane-shell`): a dropped connection or a restarted app finds
+# the same shell with what runs in it, as with tmux (12/06 SEOL: before, every reconnect gave a new shell and an agy
+# started in it was gone). The layout keeps the pane unbound, so what reads "an empty shell pane" (ws new's first
+# pane, tab fill, the team presets) is unchanged. The shell ends with its pane: a layout command that closes the pane
+# or gives it to a session reaps it (sm-session layout_command).
+#
+# An agent typed into such a shell (agy, omo, claude, codex, ccv, ccx) runs as an sm session instead, shown in the same
+# pane, and the pane goes back to the shell when it ends (12/06 SEOL: "셸에서 띄워도 하니스가 감지되면 에이전트 취급").
+# The shell knows these names as small functions (shell_integration) that ask `sm-session pane-agent` first.
+
+def pane_shell_name(pane):
+    return 'sh-' + pane.split('-', 1)[-1]
+
+
+def is_shell_pane(info):
+    return bool(info and info.get('shell') and not info.get('session'))
+
+
+def shell_panes(ws_name):
+    """The unbound shell panes of a workspace on this machine (none when it does not exist)."""
+    import sm_layout as lay
+    try:
+        panes = lay.load(ws_name)['panes']
+    except (ValueError, OSError):
+        return set()
+    return {p for p, info in panes.items() if is_shell_pane(info)}
+
+
+def ensure_pane_shell(ws_name, pane):
+    """The shell session behind an unbound shell pane, started when it has none yet. A pane that is not (or no longer)
+    one is refused: a late reconnect must not bring back the shell its pane's close just ended."""
+    if pane not in shell_panes(ws_name):
+        raise ValueError(pane + ' is not a shell pane of ' + ws_name)
+    name = pane_shell_name(pane)
+    entry = read(entry_path(name))
+    if entry:
+        if not entry.get('pane_shell'):
+            raise ValueError(name + ' is a session that is not the shell of pane ' + pane)
+        return name
+    import sm_layout as lay
+    cwd = Path(lay.load(ws_name)['cwd']).expanduser()
+    # A folder removed since: the shell opens at home rather than failing every reconnect.
+    spawn(name, 'shell', str(cwd if cwd.is_dir() else Path.home()), pane=pane, env=['SM_WORKSPACE=' + ws_name],
+          marks=dict(pane_shell=ws_name))
+    if pane not in shell_panes(ws_name):
+        reap_pane_shell(pane)  # closed while its shell started
+        raise ValueError(pane + ' was closed')
+    return name
+
+
+def reap_pane_shell(pane):
+    """End the shell of a pane that is gone or now shows a session, and forget it. Returns its name, None if none."""
+    name = pane_shell_name(pane)
+    entry = read(entry_path(name))
+    if not entry or not entry.get('pane_shell'):
+        return None
+    # A hangup, as a closed terminal gives it: an interactive shell ignores SIGTERM (which _end sends first, then waits
+    # 10 s per shell inside the layout command), and on a hangup it passes it on to its jobs.
+    meta = read(Path(entry['hold']).with_suffix('.json'))
+    if meta.get('child') and status(entry) == 'running':
+        try:
+            os.kill(meta['child'], signal.SIGHUP)
+        except ProcessLookupError:
+            pass
+        until = time.monotonic() + 2
+        while time.monotonic() < until and status(entry) == 'running':
+            time.sleep(.05)
+    _end(name, timeout=2)
+    with name_lock(name):
+        entry_path(name).unlink(missing_ok=True)
+    hold = Path(entry['hold'])
+    for path in (hold, hold.with_suffix('.json'), hold.with_suffix('.exit'), hold.with_suffix('.screen'),
+                 hold.with_suffix('.lock')):
+        path.unlink(missing_ok=True)
+    return name
+
+
+def kept_shells(ws_name):
+    """Panes whose own shell must live on: unbound shell panes, and panes showing an agent started from their shell
+    (pane_agent), which go back to that shell when the agent ends."""
+    import sm_layout as lay
+    try:
+        panes = lay.load(ws_name)['panes']
+    except (ValueError, OSError):
+        return set()
+    return {p for p, info in panes.items() if is_shell_pane(info) or
+            (info.get('session') and read(entry_path(info['session'])).get('shell_pane') == p)}
+
+
+def all_panes(ws_name):
+    import sm_layout as lay
+    try:
+        return set(lay.load(ws_name)['panes'])
+    except (ValueError, OSError):
+        return set()
+
+
+def reap_pane_shells(panes):
+    """reap_pane_shell for each; one that fails does not keep the layout command that called it from finishing."""
+    done = []
+    for pane in sorted(panes):
+        try:
+            name = reap_pane_shell(pane)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            continue
+        if name:
+            done.append(name)
+    return done
+
+
+PASS_THROUGH = 120  # pane-agent: not taken here; the shell runs the command itself
+# pane-agent took the command: it ran as a session (0), could not start (121), or was interrupted (130). Any other exit,
+# a traceback or a missing sm-session included, runs the command as typed: a broken session layer must not take agy,
+# claude and codex away from every shell pane.
+TAKEN = (0, 121, 130)
+AGENT_COMMANDS = {'claude': 'claude', 'ccv': 'claude', 'codex': 'codex', 'ccx': 'codex', 'agy': 'agy', 'omo': 'omo'}
+ANSWERS_AND_EXITS = {'-p', '--print', '-h', '--help', '-v', '-V', '--version'}
+AGY_FLAGS, AGY_VALUES = {'--sandbox', '--dangerously-skip-permissions'}, {'-m', '--model', '-r', '--resume', '--conversation'}
+
+
+def takes_over(kind, args):
+    """Whether `KIND ARGS` starts a conversation sm can run. What it cannot tell from a one-shot (a subcommand such as
+    `codex exec` or `agy models`, a prompt word, -p, --help) runs in the shell as typed."""
+    if kind in ('claude', 'codex'):
+        return not args or (args[0].startswith('-') and not ANSWERS_AND_EXITS.intersection(args))
+    if kind == 'agy':  # sm runs agy through peer's client (peer_agy.py), which takes these and nothing else
+        i = 0
+        while i < len(args):
+            if args[i] in AGY_FLAGS:
+                i += 1
+            elif args[i] in AGY_VALUES and i + 1 < len(args):
+                i += 2
+            else:
+                return False
+        return True
+    return not args
+
+
+def agent_name(kind, cwd):
+    """(name, fresh): the folder's name and the engine, as peer names an agent started by hand (kmong-auto-agy), made
+    unique. A name whose agent was also started from a shell and has ended is used again, fresh: typing agy again is a
+    new conversation, as in a plain shell, and the sidebar does not fill with agy-2, agy-3, … (the old conversation
+    stays in the engine's own history)."""
+    base = (peer_core.clean_name(Path(cwd).name) or 'agent')[:50] + '-' + kind
+    taken = peer_core.read(peer_core.root() / 'names.json')
+    name, n = base, 2
+    while True:
+        entry = read(entry_path(name))
+        if entry.get('shell_pane') and status(entry) == 'ended' and not entry.get('slept'):
+            return name, True
+        if not entry and name not in taken:
+            return name, False
+        name, n = base + '-' + str(n), n + 1
+
+
+def pane_agent(command, args):
+    """`agy` (or claude, codex, omo, ccv, ccx) typed in a pane's own shell: run it as an sm session shown in that pane,
+    wait for it to end, then give the pane back to the shell. PASS_THROUGH when this is not such a shell or not such a
+    start: the shell runs the command as typed."""
+    import sm_layout as lay
+    kind = AGENT_COMMANDS.get(command)
+    pane, ws = os.environ.get('SM_PANE_ID', ''), os.environ.get('SM_WORKSPACE', '')
+    try:
+        if not kind or not takes_over(kind, args) or not (sys.stdin.isatty() and sys.stdout.isatty()) \
+                or not pane.startswith('p-'):
+            return PASS_THROUGH
+        if read(entry_path(pane_shell_name(pane))).get('pane_shell') != ws or pane not in shell_panes(ws):
+            return PASS_THROUGH
+        cwd = os.getcwd()
+        name, fresh = agent_name(kind, cwd)
+    except Exception:  # noqa: BLE001 - until something starts, a broken check must not keep the command from running
+        return PASS_THROUGH
+    print('[sm] ' + command + ' → ' + name + ' (sm 세션으로 이 패널에 뜹니다 · 끝나면 이 셸로 돌아옵니다)', flush=True)
+    try:
+        # Typed by someone at the screen: claude, codex and omo keep the permission prompts they would have had in the
+        # shell (no -y added; a resume's -ry skips them as usual). agy runs through peer's client, which cancels every
+        # request unless told to approve, and SEOL set agy to approve on its own (12/06).
+        spawn(name, kind, cwd, pane=pane, env=['SM_WORKSPACE=' + ws], args=args, ask=kind != 'agy', fresh=fresh,
+              marks=dict(shell_pane=pane))
+        with lay.editing(ws) as layout:
+            if not is_shell_pane(layout['panes'].get(pane)):
+                raise ValueError('this pane changed while ' + name + ' started; it runs on in the background (sm show ' + name + ')')
+            layout['panes'][pane] = dict(session=name, shell=False)
+    except ValueError as error:
+        print('[sm] ' + str(error), file=sys.stderr, flush=True)
+        return 121
+    try:
+        while True:
+            time.sleep(1)
+            try:
+                info = lay.load(ws)['panes'].get(pane)
+            except ValueError:
+                return 0  # the workspace is gone
+            if not info or info.get('session') != name:
+                return 0  # the pane was closed or shows something else now: nothing to give back
+            entry = read(entry_path(name))
+            # Ended on purpose (it quit, or sm stop). A sleep or a crash is not an end: opening the pane brings it back.
+            if not entry or (status(entry) == 'ended' and not entry.get('slept')):
+                break
+    except KeyboardInterrupt:
+        return 130
+    with lay.editing(ws) as layout:
+        if (layout['panes'].get(pane) or {}).get('session') == name:
+            layout['panes'][pane] = dict(session=None, shell=True)
+    print('[sm] ' + name + ' 끝 · 이어 하려면 sm resume ' + name, flush=True)
+    return 0
+
+
+def shell_integration():
+    """Files that give a pane's own shell the agent commands, written when they change. zsh: our ZDOTDIR's .zshenv puts
+    the user's ZDOTDIR back (zsh reads its later startup files from there) and defines them, the way terminals add
+    their shell integration. bash reads no extra file in a login shell, so it runs interactive with our rc file, which
+    reads the login files itself first."""
+    folder = state_dir() / 'shell'
+    agents = folder / 'agents.sh'
+    files = {
+        agents: '''# sm pane shell (sm_session.shell_integration): an agent started here runs as an sm session shown in this
+# pane, and this shell comes back when it ends. sm-session decides; what it does not take (a subcommand, --help, -p,
+# a pipe) runs as typed, and so does everything when sm-session is missing or fails.
+__sm_agent() {
+    local __sm_k=$1 __sm_s
+    shift
+    %s pane-agent "$__sm_k" -- "$@"
+    __sm_s=$?
+    case $__sm_s in
+        %s) return $__sm_s ;;
+        *) command "$__sm_k" "$@" ;;
+    esac
+}
+''' % (shlex.quote(str(BIN / 'sm-session')), '|'.join(str(c) for c in TAKEN)) + ''.join(
+            'function %s { __sm_agent %s "$@"; }\n' % (c, c) for c in AGENT_COMMANDS),
+        folder / 'zsh' / '.zshenv': '''# sm pane shell: zsh reads its later startup files from the user's own folder again.
+if [[ -n ${SM_USER_ZDOTDIR-} ]]; then ZDOTDIR=$SM_USER_ZDOTDIR; else unset ZDOTDIR; fi
+unset SM_USER_ZDOTDIR
+[[ -r ${ZDOTDIR:-$HOME}/.zshenv ]] && source ${ZDOTDIR:-$HOME}/.zshenv
+source %s
+''' % shlex.quote(str(agents)),
+        folder / 'bashrc': '''# sm pane shell: what a login bash reads, then the agent commands.
+[ -r /etc/profile ] && . /etc/profile
+if [ -r ~/.bash_profile ]; then . ~/.bash_profile
+elif [ -r ~/.bash_login ]; then . ~/.bash_login
+elif [ -r ~/.profile ]; then . ~/.profile
+fi
+. %s
+''' % shlex.quote(str(agents)),
+    }
+    for path, text in files.items():
+        if not path.exists() or path.read_text() != text:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+    return dict(zsh=str(folder / 'zsh'), bash=str(folder / 'bashrc'))
+
+
+def pane_shell_command(shell):
+    """A pane's own shell with the agent commands (shell_integration); another shell starts as a plain login shell."""
+    files = shell_integration()
+    kind = Path(shell).name
+    if kind == 'zsh':
+        keep = ['SM_USER_ZDOTDIR=' + os.environ['ZDOTDIR']] if os.environ.get('ZDOTDIR') else []
+        return keep + ['ZDOTDIR=' + files['zsh'], shell, '-l']
+    if kind == 'bash':
+        return [shell, '--rcfile', files['bash'], '-i']
+    return [shell, '-l']
 
 
 def view_state(name, every=None):
@@ -1568,9 +2093,16 @@ def watch_states(fd, interval=.3, heartbeat=20, steady=2.0, settle=5.0):
 
 
 def last_screen(name):
-    """A frozen snapshot, including conversion of pre-snapshot holders' raw logs."""
+    """A frozen snapshot, including conversion of pre-snapshot holders' raw logs. A running native agy session draws
+    its current screen instead (SEOL 12/09: "sm screen은 지금 화면을 반환")."""
     try:
-        path = Path(load(name)['hold']).with_suffix('.screen')
+        entry = load(name)
+        if native(entry) and status(entry) == 'running':
+            try:
+                return ask_holder(entry, T_SCREEN, b'', T_SCREEN_R)
+            except (OSError, ValueError):
+                pass  # the frame it left, if any
+        path = Path(entry['hold']).with_suffix('.screen')
         if not path.exists():
             return b''
         result = subprocess.run([str(BIN / 'peer-hold'), 'screen', '--file', str(path)],
@@ -1670,7 +2202,9 @@ def remote(host, argv, tty=False):
         # falls back to a new connection and says so in the pane ("Session open refused by peer"), and the stage took
         # that text for the agent's screen. The app learns of a real failure from the exit, a person at `sm attach`
         # still reads why. Past 10 panes a fresh connection is what costs (3-40 s on 11/07 through `home path`).
-        quiet = ['-o', 'LogLevel=QUIET'] if '--no-screen' in argv else []
+        # A person at `sm attach` keeps real errors but not the INFO line ssh prints on every exit ("Shared connection
+        # to arch closed.").
+        quiet = ['-o', 'LogLevel=QUIET' if '--no-screen' in argv else 'LogLevel=ERROR']
         os.execvp('ssh', ['ssh', '-t', '-o', 'ConnectTimeout=5'] + quiet + lane(host, argv) + [alias(host), command])
     # Short commands get their own ssh master. The shared one carries every attached pane and hits the server's
     # MaxSessions (10 by default), and the fresh connection ssh falls back to then failed on a shaky network:

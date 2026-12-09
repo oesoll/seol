@@ -13,7 +13,7 @@ An agent is an **sm session**: a name, one Claude Code or Codex conversation beh
 sm spawn NAME --kind claude|codex [--cwd DIR] [--host HOST] [-- engine args or "first prompt"]
 sm resume NAME[@HOST] [-- ARGS]      # same conversation; ARGS such as -m MODEL apply to it
 sm stop NAME[@HOST]                  # ends it on purpose; it stays ended until resumed
-sm ls [--ws WS] [--background]       sm where [NAME]      sm tail NAME [--lines N]
+sm ls [--ws WS] [--background]       sm where [NAME]      sm tail NAME [--lines N] [--screen]
 sm keys NAME KEY…                    # type into a screen peer cannot answer yet; read it first
 sm run HOST -- CMD                   sm cp [HOST:]SRC [HOST:]DST
 ```

@@ -458,6 +458,24 @@ def pane_home(ref):
     return None
 
 
+PANE_GONE = 3  # attach --pane-shell: the pane is not (or no longer) an unbound shell pane; the app stops reconnecting
+
+
+def pane_shell_attach(pane, ws):
+    """The app's view of an unbound layout pane: the shell the session layer keeps for it, started on first use."""
+    if not ws:
+        sys.exit('usage: sm attach --pane-shell PANE --ws WS[@HOST]')
+    name, host = split(ws)
+    if host != peer_core.host():
+        sm.remote(host, ['attach', '--pane-shell', pane, '--ws', name], tty=True)  # never returns
+    try:
+        session = sm.ensure_pane_shell(name, pane)
+    except ValueError as error:
+        print('sm: ' + str(error), file=sys.stderr)
+        sys.exit(PANE_GONE)
+    sm.attach(session)
+
+
 def layout_command(verb, rest, as_json):
     ws_flag = None
     split_at = rest.index('--') if '--' in rest else len(rest)
@@ -510,7 +528,9 @@ def layout_command(verb, rest, as_json):
             if host != peer_core.host():
                 sys.stdout.buffer.write(sm.remote(host, ['ws', 'rm', name] + (['--json'] if as_json else []) + (['--no-app'] if no_app else [])))
                 return
+            panes = sm.all_panes(name)
             value = lay.ws_rm(name)
+            sm.reap_pane_shells(panes)  # each pane's own shell ends with its workspace
             if not no_app and not is_app_host():
                 value['sidebar'] = to_app(['ws', 'rm', name + '@' + host], quiet=True)
             if not as_json:
@@ -564,6 +584,9 @@ def layout_command(verb, rest, as_json):
     value = None
     shown_before = {i.get('session') for i in lay.load(name)['panes'].values() if i.get('session')} \
         if verb == 'close' or (verb == 'tab' and rest[:1] == ['close']) else set()
+    # A pane this command closes or hands to a session (close, tab close, tab fill, bind, an agent taking ws new's first
+    # pane): the shell the session layer kept for it ends with it (sm_session.kept_shells, reap_pane_shell).
+    panes_before = sm.all_panes(name) if verb not in ('layout', 'watch') else set()
     if verb == 'watch':
         for ws in lay.watch(name):
             print(json.dumps(ws, ensure_ascii=False), flush=True)
@@ -708,6 +731,7 @@ def layout_command(verb, rest, as_json):
         if len(rest) < 2:
             raise ValueError('usage: sm bind PANE SESSION')
         value = dict(pane=lay.bind(name, rest[0], rest[1]))
+    sm.reap_pane_shells(panes_before - sm.kept_shells(name))
     if value is None:
         value = dict(ok=True)
     if isinstance(value, dict) and verb != 'layout':
@@ -822,25 +846,40 @@ def main(argv):
             sm.input_bytes(name, data)
         else:
             sm.remote(host, ['input', name, '--b64', base64.b64encode(data).decode('ascii')])
+    elif verb == 'pane-agent':
+        # A pane's own shell asks this before it runs agy, claude, … (sm_session.shell_integration); not for people.
+        cut = rest.index('--') if '--' in rest else len(rest)
+        sys.exit(sm.pane_agent(rest[0] if rest else '', rest[cut + 1:]))
     elif verb in ('attach', 'resume', 'stop', 'tail'):
         # resume NAME -- ARGS: engine options for the resumed conversation (e.g. -m MODEL), after `-ry ID`.
         extra = rest[rest.index('--') + 1:] if '--' in rest else []
         rest = rest[:rest.index('--')] if '--' in rest else rest
         p = argparse.ArgumentParser(prog='sm ' + verb)
-        p.add_argument('target'); p.add_argument('--lines', type=int, default=40); p.add_argument('--raw', action='store_true')
+        p.add_argument('target', nargs='?'); p.add_argument('--lines', type=int, default=40); p.add_argument('--raw', action='store_true')
+        p.add_argument('--screen', action='store_true', help="tail: the terminal's text instead of the conversation")
         p.add_argument('--passive', action='store_true')
         p.add_argument('--no-screen', action='store_true', help='the app draws the last screen itself (attach only)')
+        p.add_argument('--rejoin', type=int, help=argparse.SUPPRESS)  # a viewer that ended execs back in (sm_session.attach)
+        # The app's unbound layout pane: the shell the session layer keeps for it (sm_session.ensure_pane_shell).
+        p.add_argument('--pane-shell', metavar='PANE', help=argparse.SUPPRESS)
+        p.add_argument('--ws', help=argparse.SUPPRESS)
         a = p.parse_args(rest)
+        if verb == 'attach' and a.pane_shell:
+            pane_shell_attach(a.pane_shell, a.ws)
+            return
+        if not a.target:
+            p.error('the following arguments are required: target')
         name, host = split(a.target)
         local = host == peer_core.host()
         if verb == 'attach':
             if local:
-                sm.attach(name, a.passive, screen=not a.no_screen)
+                sm.attach(name, a.passive, screen=not a.no_screen, rejoin=a.rejoin)
                 return
             sm.remote(host, ['attach', name] + (['--passive'] if a.passive else []) + (['--no-screen'] if a.no_screen else []), tty=True)
             return
         elif verb == 'tail':
-            out = sm.tail(name, a.lines, a.raw) if local else sm.remote(host, ['tail', name, '--lines', str(a.lines)] + (['--raw'] if a.raw else []))
+            out = sm.tail(name, a.lines, a.raw, a.screen) if local else sm.remote(
+                host, ['tail', name, '--lines', str(a.lines)] + (['--raw'] if a.raw else []) + (['--screen'] if a.screen else []))
             sys.stdout.buffer.write(out)
         else:
             forward = [verb, name, '--json'] + (['--'] + extra if verb == 'resume' and extra else [])

@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""A stand-in for agy-tui serve/attach (agy-tui/design/seam.md): the holder contract without agy."""
+import json, os, signal, socket, sys, time
+from pathlib import Path
+
+argv = sys.argv[1:]
+
+def opt(name, default=None):
+    return argv[argv.index(name) + 1] if name in argv else default
+
+def frame(kind, payload):
+    return bytes([kind]) + len(payload).to_bytes(4, 'big') + payload
+
+if argv[:2] == ['serve', '--check']:
+    print('{"proto":1}'); sys.exit(0)
+if argv[:1] == ['attach']:
+    Path(os.environ['SM_TEST_ATTACH_LOG']).write_text(json.dumps(argv))
+    sys.exit(0)
+if argv[:1] != ['serve']:
+    sys.exit(2)
+sock = opt('--sock'); cwd = opt('--cwd')
+env = [argv[i + 1] for i, a in enumerate(argv) if a == '--env']
+args = argv[argv.index('--') + 1:] if '--' in argv else []
+r, w = os.pipe()
+if os.fork():
+    os.close(w); os.read(r, 1)
+    print(json.dumps(json.loads(Path(sock).with_suffix('.json').read_text()) | {'sock': sock}, ensure_ascii=False)); sys.exit(0)
+os.setsid()
+if os.fork():
+    os._exit(0)
+os.close(r)
+fd = os.open('/dev/null', os.O_RDWR)
+for n in (0, 1, 2): os.dup2(fd, n)
+try: os.unlink(sock)
+except FileNotFoundError: pass
+srv = socket.socket(socket.AF_UNIX); srv.bind(sock); srv.listen(8)
+started = time.time()
+Path(sock).with_suffix('.json').write_text(json.dumps(dict(holder=os.getpid(), child=os.getpid(), cmd=args, cwd=cwd, started=started, env=env, driver='agy', proto=1)))
+os.write(w, b'1'); os.close(w)
+lines = ['you: hello', 'agy: started with ' + ' '.join(args)]
+screen = b'\x1b[?2026h\x1b[H\x1b[2Jagy live screen\r\n> \x1b[?2026l'
+
+def end(*_):
+    Path(sock).with_suffix('.screen').write_bytes(b'PHSC\x01' + (80).to_bytes(2, 'big') + (24).to_bytes(2, 'big') + b'\x1b[H\x1b[2Jagy last screen\r\nbye')
+    Path(sock).with_suffix('.exit').write_text('0')
+    for p in (Path(sock), Path(sock).with_suffix('.json')):
+        p.unlink(missing_ok=True)
+    os._exit(0)
+signal.signal(signal.SIGTERM, end); signal.signal(signal.SIGHUP, end)
+while True:
+    c, _ = srv.accept()
+    with c:
+        hdr = c.recv(5)
+        if len(hdr) < 5: continue
+        size = int.from_bytes(hdr[1:5], 'big'); payload = c.recv(size) if size else b''
+        if hdr[0] == 4:
+            c.sendall(frame(12, json.dumps(dict(holder=os.getpid(), child=os.getpid(), cols=0, rows=0, viewers=0, active=0, seen=0, ring=0, started=started, cwd=cwd, driver='agy', proto=1)).encode()))
+        elif hdr[0] == 5:
+            n = int.from_bytes(payload, 'big') if len(payload) == 4 else 40
+            c.sendall(frame(13, ('\n'.join(lines[-n:]) + '\n').encode()))
+        elif hdr[0] == 6:
+            c.sendall(frame(14, screen))

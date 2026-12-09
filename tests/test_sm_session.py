@@ -29,6 +29,9 @@ if not (BIN / 'peer-hold').exists():
 import peer_core  # noqa: E402
 import sm_session as sm  # noqa: E402
 
+REAL_LAUNCHER = sm.launcher  # setUp swaps in fake_launcher; the native agy tests need the real argument layout
+FAKE_AGY_TUI = Path(__file__).resolve().parent / 'fake-agy-tui'
+
 
 def secrets_hex():
     import secrets
@@ -79,11 +82,109 @@ class SmSessionTests(unittest.TestCase):
         time.sleep(.3)
         return sm.tail(name).decode()
 
+    def test_tail_is_the_conversation_and_tail_screen_the_terminal(self):
+        # SEOL 12/09: "tail은 말 그대로 해당 대화의 tail만". Before the agent has any history its screen stands in.
+        self.spawn()
+        entry = sm.load('lane'); entry['session'] = 'conv-1'; sm.write(sm.entry_path('lane'), entry)
+        self.assertIn('agent claude', self.tail(), 'no history yet: the screen')
+        history = self.temp / 'conv-1.jsonl'
+        records = [
+            dict(type='user', message=dict(role='user', content='fix the login bug')),
+            dict(type='user', isMeta=True, message=dict(role='user', content='<system-reminder>x</system-reminder>')),
+            dict(type='assistant', message=dict(role='assistant', content=[dict(type='text', text='Looking at auth.py.')])),
+            dict(type='assistant', message=dict(role='assistant', content=[
+                dict(type='tool_use', id='t1', name='Bash', input=dict(command='pytest -q tests/test_auth.py'))])),
+            dict(type='user', message=dict(role='user', content=[
+                dict(type='tool_result', tool_use_id='t1', is_error=True, content='1 failed')])),
+            dict(type='assistant', isSidechain=True, message=dict(role='assistant', content=[dict(type='text', text='subagent')])),
+        ]
+        history.write_text(''.join(json.dumps(r) + '\n' for r in records))
+        sm.peer_core.write(sm.peer_core.path('sessions', 'claude:conv-1'),
+                           dict(id='claude:conv-1', session='conv-1', kind='claude', name='lane', hold=entry['hold'],
+                                observed=time.time(), transcript=str(history), state='working'))
+        self.assertEqual(self.tail().splitlines(), ['› fix the login bug', 'Looking at auth.py.',
+                                                    '⏺ Bash(pytest -q tests/test_auth.py)', '  ⎿ error: 1 failed', '[working]'])
+        self.assertIn('agent claude', sm.tail('lane', screen=True).decode())
+        self.assertEqual(sm.tail('lane', lines=2).decode().splitlines(), ['  ⎿ error: 1 failed', '[working]'])
+
+    def test_codex_tail_reads_turn_items(self):
+        def item(kind, done=True, **fields):
+            return dict(type='event_msg', payload=dict(type='item_completed' if done else 'item_started', item=dict(type=kind, **fields)))
+        records = [item('UserMessage', id='u', content=[dict(type='text', text='run the tests')]),
+                   item('Reasoning', id='r'),
+                   item('CommandExecution', done=False, id='c', command=['/bin/zsh', '-lc', 'pytest'], status='inProgress'),
+                   item('AgentMessage', id='a', content=[dict(type='Text', text='All green.')])]
+        self.assertEqual(sm.codex_items(records), ['', '› run the tests', '⏺ $ pytest (running)', 'All green.'])
+
     def kill_holder(self, name='lane'):
         meta = sm.read(Path(sm.load(name)['hold']).with_suffix('.json'))
         os.kill(meta['holder'], signal.SIGKILL)  # like a reboot: no exit record
         os.kill(meta['child'], signal.SIGKILL)
         time.sleep(.3)
+
+    def native_agy(self, name='ag'):
+        """A native agy session (agy-tui serve) held by the stand-in serve in tests/fake-agy-tui."""
+        os.environ['SM_TEST_AGY_TUI'] = str(FAKE_AGY_TUI)
+        with patch.object(sm, 'launcher', REAL_LAUNCHER):
+            sm.spawn(name, 'agy', str(self.work), timeout=.3)
+        return sm.load(name)
+
+    def test_agy_runs_without_a_pty_when_agy_tui_can_serve(self):
+        entry = self.native_agy()
+        self.assertEqual(entry.get('driver'), 'agy')
+        self.assertEqual(sm.status(entry), 'running')
+        meta = sm.read(Path(entry['hold']).with_suffix('.json'))
+        self.assertTrue(sm.holds_socket(meta['holder'], entry['hold']))  # restore must not start a second holder
+        # sm tail is the conversation, sm screen the screen as it is now
+        out = sm.tail('ag', 1).decode()
+        self.assertIn('--dangerously-skip-permissions', out)
+        self.assertNotIn('you: hello', out)
+        self.assertIn(b'agy live screen', sm.last_screen('ag'))
+        with self.assertRaisesRegex(ValueError, 'peer say ag'):
+            sm.keys('ag', ['Enter'])
+        with self.assertRaisesRegex(ValueError, 'peer say ag'):
+            sm.input_bytes('ag', b'x')
+        self.assertTrue(sm.looked_at(entry) is False)
+        sm.stop('ag')
+        self.assertEqual(sm.status(sm.load('ag')), 'ended')
+        self.assertIn(b'agy last screen', sm.last_screen('ag'))  # the frame serve left, read as peer-hold's
+        self.assertEqual(sm.tail('ag').decode().splitlines()[-2:], ['bye', '[ag has ended (exit 0)]'])
+
+    def test_agy_stays_on_peer_hold_when_told_or_when_agy_tui_cannot_serve(self):
+        os.environ['SM_AGY_NATIVE'] = '0'
+        try:
+            self.assertIsNone(self.native_agy('ag').get('driver'))
+        finally:
+            del os.environ['SM_AGY_NATIVE']
+        old = self.temp / 'old-agy-tui'
+        old.write_text('#!/bin/sh\nexit 2\n'); old.chmod(0o755)  # an agy-tui from before serve
+        os.environ['SM_TEST_AGY_TUI'] = str(old)
+        with patch.object(sm, 'launcher', REAL_LAUNCHER):
+            sm.spawn('ag2', 'agy', str(self.work), timeout=.3)
+        self.assertIsNone(sm.load('ag2').get('driver'))
+
+    def test_a_native_viewer_comes_back_through_rejoin_and_a_stop_sticks(self):
+        self.native_agy()
+        log = self.temp / 'attach.json'
+        env = dict(os.environ, SM_TEST_ATTACH_LOG=str(log))
+        cmd = [sys.executable, str(BIN / 'sm-session'), 'attach', 'ag']
+        subprocess.run(cmd + ['--no-screen'], env=env, stdin=subprocess.DEVNULL, timeout=20, check=True)
+        argv = json.loads(log.read_text())
+        hold = sm.load('ag')['hold']
+        self.assertEqual(argv[:9], ['attach', '--sock', hold, '--name', 'ag', '--sm-session', str(sm.BIN / 'sm-session'),
+                                    '--rejoin', '0'])
+        self.assertIn('--no-screen', argv)
+        # The viewer ended because the session was stopped: coming back as a later pass waits for a key (stdin closed
+        # here, so it leaves) instead of starting it again.
+        sm.stop('ag')
+        log.unlink()
+        subprocess.run(cmd + ['--rejoin', '0'], env=env, stdin=subprocess.DEVNULL, timeout=20, check=True)
+        self.assertEqual(sm.status(sm.load('ag')), 'ended')
+        self.assertFalse(log.exists())
+        # A first open wakes it, then hands the screen to the client.
+        subprocess.run(cmd + ['--no-screen'], env=env, stdin=subprocess.DEVNULL, timeout=20, check=True)
+        self.assertEqual(sm.status(sm.load('ag')), 'running')
+        self.assertTrue(log.exists())
 
     def test_one_agent_per_name(self):
         first = self.spawn(args=['--model', 'm'])
@@ -548,9 +649,14 @@ class SmSessionTests(unittest.TestCase):
                 calls.append(cmd)
                 raise SystemExit(0)  # the viewer would stay attached; stop the loop here
             return real(cmd, *a, **k)
-        with patch.object(sm.subprocess, 'run', run), self.assertRaises(SystemExit):
+        def execv(path, argv):
+            calls.append(argv)
+            raise SystemExit(0)  # a peer-hold that rejoins replaces this process instead
+        with patch.object(sm.subprocess, 'run', run), patch.object(sm.os, 'execv', execv), self.assertRaises(SystemExit):
             sm.attach('lane')
         self.assertTrue(calls[0][0].endswith('peer-hold') and calls[0][1:3] == ['attach', '--sock'])
+        if sm.hold_rejoins():
+            self.assertEqual(calls[0][calls[0].index('--rejoin'):], ['--rejoin', '0', '--', str(sm.BIN / 'sm-session'), 'attach', 'lane'])
         self.assertIn('-ry sid-4', self.tail())
 
     def test_name_of_a_live_session_elsewhere_is_refused(self):
@@ -583,6 +689,119 @@ class SmSessionTests(unittest.TestCase):
                 self.assertEqual(sm.status(sm.load('dev')), 'running')
         finally:
             self.launch.start()
+
+    def test_a_shell_pane_keeps_one_shell_without_its_name_and_it_ends_with_the_pane(self):
+        """12/06: a reconnect gave a new shell. Each unbound shell pane now has its own held shell (sh-<pane>)."""
+        import sm_layout as lay
+        cli = runpy.run_path(str(BIN / 'sm-session'))['main']
+        self.launch.stop()  # real launcher: kind=shell runs $SHELL -l under the holder
+        try:
+            with patch.dict(os.environ, SHELL='/bin/sh'):
+                os.environ.pop('SM_TEST_LAUNCHER')  # a real /bin/sh (patch.dict puts it back)
+                lay.ws_new('shws', self.work)
+                first = lay.load('shws')['tabs'][0]['focus']
+                name = sm.ensure_pane_shell('shws', first)
+                entry = sm.load(name)
+                self.assertEqual((name, entry['pane_shell'], entry['cwd'], sm.status(entry)),
+                                 (sm.pane_shell_name(first), 'shws', str(self.work.resolve()), 'running'))
+                self.assertEqual(sm.ensure_pane_shell('shws', first), name)
+                self.assertEqual(sm.load(name)['hold'], entry['hold'])  # the same shell, not a second one
+                time.sleep(.5)
+                # An agent started in it must not take the shell's name; it still knows its pane and workspace.
+                screen = sm.keys(name, ['echo', 'Space', 'N=$' + '{PEER_NAME:-none}', 'Space', 'W=$SM_WORKSPACE', 'Enter'],
+                                 wait=1).decode()
+                self.assertIn('N=none W=shws', screen)
+                self.assertNotIn(name, [r['name'] for r in sm.ls()['sessions']])
+
+                second = lay.split('shws', first, 'right', .5, None, True)
+                other = sm.ensure_pane_shell('shws', second)
+                with patch('builtins.print'):
+                    cli(['close', second, '--ws', 'shws'])
+                self.assertFalse(sm.read(sm.entry_path(other)))
+                self.assertEqual(sm.status(entry), 'running')  # the pane left open keeps its shell
+                with self.assertRaisesRegex(ValueError, 'not a shell pane'):
+                    sm.ensure_pane_shell('shws', second)  # a late reconnect does not bring it back
+
+                self.kill_holder(name)
+                self.assertEqual(sm.restore()['restored'], [])  # it starts again when its pane is shown, not at boot
+                gone = subprocess.run([sys.executable, str(BIN / 'sm-session'), 'attach', '--pane-shell', second,
+                                       '--ws', 'shws'], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                self.assertEqual(gone.returncode, 3, gone.stderr)
+        finally:
+            self.launch.start()
+
+    def test_a_pane_shell_knows_the_agent_commands(self):
+        import sm_layout as lay
+        self.launch.stop()
+        try:
+            for shell in ('/bin/zsh', '/bin/bash'):
+                if not Path(shell).exists():
+                    continue
+                home = self.temp / ('home-' + Path(shell).name); home.mkdir()
+                (home / '.zshrc').write_text('')  # no zsh-newuser-install screen
+                with self.subTest(shell=shell), patch.dict(os.environ, SHELL=shell, HOME=str(home)):
+                    os.environ.pop('SM_TEST_LAUNCHER')
+                    ws = 'fn' + Path(shell).name
+                    lay.ws_new(ws, self.work)
+                    name = sm.ensure_pane_shell(ws, lay.load(ws)['tabs'][0]['focus'])
+                    time.sleep(1)
+                    screen = sm.keys(name, ['type', 'Space', 'agy', 'Enter'], wait=1.5).decode()
+                    self.assertRegex(screen, r'agy is a (shell )?function')
+                    # Not taken (a prompt word): it runs as typed, each argument whole. A stand-in omo shows them.
+                    bindir = home / 'bin'; bindir.mkdir()
+                    (bindir / 'omo').write_text('#!/bin/sh\nfor a in "$@"; do echo "arg[$a]"; done\n')
+                    (bindir / 'omo').chmod(0o755)
+                    screen = sm.keys(name, ['PATH=' + str(bindir) + ':$PATH', 'Space', 'omo', 'Space', "'two words'",
+                                            'Space', 'x', 'Enter'], wait=1.5).decode()
+                    self.assertIn('arg[two words]', screen)
+                    self.assertIn('arg[x]', screen)
+                    began = time.monotonic()
+                    sm.reap_pane_shell(lay.load(ws)['tabs'][0]['focus'])
+                    self.assertLess(time.monotonic() - began, 3)  # a hangup ends it; SIGTERM waited 10 s
+        finally:
+            self.launch.start()
+
+    def test_an_agent_typed_into_a_pane_shell_runs_as_a_session_and_gives_the_pane_back(self):
+        """12/06 SEOL: agy started in a shell pane should be an sm agent; quitting it brings the shell back."""
+        import sm_layout as lay
+        for kind, args in (('agy', []), ('agy', ['-m', 'x', '--sandbox']), ('claude', []), ('codex', ['-m', 'y'])):
+            self.assertTrue(sm.takes_over(kind, args), (kind, args))
+        for kind, args in (('agy', ['models']), ('claude', ['-p', 'hi']), ('claude', ['mcp', 'list']),
+                           ('codex', ['exec', 'x']), ('claude', ['--version']), ('omo', ['x'])):
+            self.assertFalse(sm.takes_over(kind, args), (kind, args))
+        lay.ws_new('agws', self.work)
+        pane = lay.load('agws')['tabs'][0]['focus']
+        shell = sm.ensure_pane_shell('agws', pane)  # the stand-in launcher: a held process is enough here
+        tty = SimpleNamespace(isatty=lambda: True)
+        with patch.dict(os.environ, SM_PANE_ID=pane, SM_WORKSPACE='agws'), patch('sys.stdin', tty), \
+                patch('sys.stdout', tty), patch.object(sm, 'wait_registered', return_value=None), patch('builtins.print'), \
+                patch('os.getcwd', return_value=str(self.work)):  # the shell's folder
+            self.assertEqual(sm.pane_agent('agy', ['models']), sm.PASS_THROUGH)
+            with ThreadPoolExecutor(1) as pool:
+                done = pool.submit(sm.pane_agent, 'agy', [])
+                for _ in range(100):
+                    name = lay.load('agws')['panes'][pane].get('session')
+                    if name:
+                        break
+                    time.sleep(.1)
+                self.assertEqual(name, 'w-agy')
+                self.assertEqual(sm.load(name)['shell_pane'], pane)
+                self.assertEqual(sm.kept_shells('agws'), {pane})  # its shell waits underneath
+                sm.stop(name)
+                self.assertEqual(done.result(timeout=10), 0)
+                self.assertTrue(sm.is_shell_pane(lay.load('agws')['panes'][pane]))
+                # Typed again: a new conversation under the same name, not w-agy-2.
+                again = pool.submit(sm.pane_agent, 'agy', [])
+                for _ in range(100):
+                    if lay.load('agws')['panes'][pane].get('session'):
+                        break
+                    time.sleep(.1)
+                self.assertEqual(lay.load('agws')['panes'][pane].get('session'), 'w-agy')
+                self.assertEqual(sm.status(sm.load('w-agy')), 'running')
+                sm.stop('w-agy')
+                self.assertEqual(again.result(timeout=10), 0)
+        self.assertTrue(sm.is_shell_pane(lay.load('agws')['panes'][pane]))
+        self.assertEqual(sm.status(sm.load(shell)), 'running')  # the same shell to come back to
 
     def test_keys_type_into_the_session_and_return_its_screen(self):
         """sm keys: answer a screen that stops an agent you started (tmux send-keys), and see what happened."""
