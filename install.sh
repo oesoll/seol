@@ -42,14 +42,14 @@ config="${PEER_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/peer}"; mkdir -p "$conf
 ln -sfn "$smux/bin/peer" "$HOME/.local/bin/peer"
 [ $mac = 1 ] || ln -sfn "$smux/bin/sm-session" "$HOME/.local/bin/sm"   # on Linux `sm` is the session CLI itself
 
-# Prebuilt Mac pieces, used only while sm, fine and hold are exactly what the release was built from.
+# Prebuilt Mac pieces, used only while sm, fine, hold and agy-tui are exactly what the release was built from.
 prebuilt=""
 if [ $mac = 1 ] && [ "$(uname -m)" = arm64 ] && [ $from_source = 0 ] && [ -f "$here/RELEASE" ]; then
-    step "prebuilt apps and peer-hold"
+    step "prebuilt apps, peer-hold and agy-tui"
     tag=$(sed -n 1p "$here/RELEASE")
     want() { sed -n "s/^$1 //p" "$here/RELEASE"; }
     if [ "$(want sm)" = "$(git -C "$here/sm" rev-parse HEAD)" ] && [ "$(want fine)" = "$(git -C "$here/fine" rev-parse HEAD)" ] \
-        && [ "$(want hold)" = "$(git -C "$here" rev-parse HEAD:hold)" ]; then
+        && [ "$(want hold)" = "$(git -C "$here" rev-parse HEAD:hold)" ] && [ "$(want agy-tui)" = "$(git -C "$here" rev-parse HEAD:agy-tui)" ]; then
         dl="$smux/release/$tag"
         if [ ! -x "$dl/seol/bin/peer-hold" ]; then
             rm -rf "$dl"; mkdir -p "$dl"
@@ -66,7 +66,10 @@ fi
 step "peer-hold (keeps each agent's terminal alive)"
 cargo=$(command -v cargo || true); [ -n "$cargo" ] || { [ -x "$HOME/.cargo/bin/cargo" ] && cargo="$HOME/.cargo/bin/cargo"; }
 if [ -n "$prebuilt" ]; then
-    install -m 0755 "$prebuilt/bin/peer-hold" "$smux/bin/peer-hold" && echo "installed $smux/bin/peer-hold (prebuilt)"
+    # An unchanged binary is left alone: sm restarts idle agents when peer-hold is newer than them.
+    if cmp -s "$prebuilt/bin/peer-hold" "$smux/bin/peer-hold"; then echo "$smux/bin/peer-hold is up to date (prebuilt)"
+    else install -m 0755 "$prebuilt/bin/peer-hold" "$smux/bin/peer-hold.new" && mv -f "$smux/bin/peer-hold.new" "$smux/bin/peer-hold" \
+        && echo "installed $smux/bin/peer-hold (prebuilt)"; fi
 elif [ -n "$cargo" ]; then
     PATH="$(dirname "$cargo"):$PATH" sh "$here/hold/install.sh" "$smux/bin"
 else
@@ -75,7 +78,11 @@ fi
 
 step "agy-tui (the full-screen client 'peer run agy' opens in a terminal)"
 # Without it, agy runs in peer's text client as before.
-if [ -n "$cargo" ]; then
+if [ -n "$prebuilt" ] && [ -x "$prebuilt/bin/agy-tui" ]; then
+    if cmp -s "$prebuilt/bin/agy-tui" "$smux/bin/agy-tui"; then echo "$smux/bin/agy-tui is up to date (prebuilt)"
+    else install -m 0755 "$prebuilt/bin/agy-tui" "$smux/bin/agy-tui.new" && mv -f "$smux/bin/agy-tui.new" "$smux/bin/agy-tui" \
+        && echo "installed $smux/bin/agy-tui (prebuilt)"; fi
+elif [ -n "$cargo" ]; then
     PATH="$(dirname "$cargo"):$PATH" sh "$here/agy-tui/install.sh" "$smux/bin" || echo "· agy-tui did not build; agy keeps the text client"
 else
     echo "· needs Rust; agy keeps the text client"

@@ -34,7 +34,7 @@ git clone --recursive https://github.com/oesoll/seol ~/.local/share/seol
 sh ~/.local/share/seol/install.sh --accept-inbound --codex-alias
 ```
 
-macOS 14+ on Apple Silicon (the apps come prebuilt); the session layer and peer also run on Linux, where Rust builds `peer-hold`. Needs git and Python 3.9+.
+macOS 14+ on Apple Silicon (the apps come prebuilt); the session layer and peer also run on Linux, where Rust builds `peer-hold` and `agy-tui`. Needs git and Python 3.9+.
 
 ## Use
 
@@ -48,8 +48,8 @@ sm stop review                                   # ends it on purpose; sm resume
 `sm --help` and `peer -h` list the rest. The agent skills `seol` and `peer` teach your agents the same.
 
 `sm spawn --kind` offers Claude Code, Codex, OmO (`omo`), Antigravity CLI (`agy`), and a plain `shell`.
-OmO uses its peer extension; managed Antigravity uses one ACP conversation with a text interface,
-not the stock fullscreen TUI. Both can receive `peer say` while idle and resume by name.
+OmO uses its peer extension; Antigravity runs as one ACP conversation drawn by [agy-tui](agy-tui/README.md),
+seol's own full-screen client, instead of the stock TUI. Both can receive `peer say` while idle and resume by name.
 Pi, OMP, and OpenCode can [message independently](peer/STANDALONE.md) without adding launch choices.
 
 ## Repositories

@@ -8,8 +8,8 @@ seol has three parts, each its own repository linked here as a submodule: **peer
 
 - macOS 14+ on Apple Silicon for the apps, or Linux for the session layer and peer alone.
 - `git` and `python3` 3.9+ (on a Mac both come with the Command Line Tools: `xcode-select --install`).
-- On an Apple Silicon Mac that is all: the apps and `peer-hold` come prebuilt from the release.
-- On Linux, or with `--from-source`, Rust (`cargo`) builds `peer-hold`, and on a Mac building the apps needs **Xcode** itself (the Command Line Tools lack the SwiftUI macros the apps use).
+- On an Apple Silicon Mac that is all: the apps, `peer-hold` and `agy-tui` come prebuilt from the release.
+- On Linux, or with `--from-source`, Rust (`cargo`) builds `peer-hold` and `agy-tui`, and on a Mac building the apps needs **Xcode** itself (the Command Line Tools lack the SwiftUI macros the apps use).
 - Claude Code and/or Codex installed and logged in. seol starts them as they are.
 
 Install anything missing that the person's package manager can install without questions (for example `brew install rust`). Ask before anything that needs their password.
