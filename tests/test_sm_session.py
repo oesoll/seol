@@ -201,6 +201,16 @@ class SmSessionTests(unittest.TestCase):
         sm.write(sm.entry_path(name), entry)
         return entry
 
+    def test_a_codex_started_without_a_prompt_says_it_has_no_conversation(self):
+        # 12/10: the spawn waited out its 30 s and said only "not registered yet".
+        entry = self.native_codex_entry(thread=None)
+        with patch.object(sm, 'status', return_value='running'):
+            start = time.monotonic()
+            self.assertIsNone(sm.wait_registered(entry, 10))
+            self.assertLess(time.monotonic() - start, 5)
+            self.assertTrue(sm.result(entry, 'spawned')['no_conversation'])
+            self.assertNotIn('no_conversation', sm.result(entry, 'spawned', dict(state='idle')))
+
     def test_codex_goes_native_only_for_an_unattended_launch_the_host_takes(self):
         host = self.temp / 'host'
         host.write_text('#!/bin/sh\nfor a; do [ "$a" = fork ] && exit 1; done\nexit 0\n'); host.chmod(0o755)
@@ -750,6 +760,19 @@ class SmSessionTests(unittest.TestCase):
         self.assertNotIn('-ry', text)
         with self.assertRaisesRegex(ValueError, 'running'):
             self.spawn(fresh=True)
+
+    def test_fresh_moves_the_ended_conversation_off_the_name(self):
+        # 12/10: after a few --fresh starts peer listed several ended agents of one name and could not say which to use.
+        self.spawn()
+        for n in ('one', 'two'):
+            sm.stop('lane')
+            ident = 'claude:' + n
+            peer_core.write(peer_core.path('sessions', ident), dict(id=ident, session=n, name='lane', kind='claude', state='gone'))
+            names = peer_core.read(peer_core.root() / 'names.json')
+            peer_core.write(peer_core.root() / 'names.json', dict(names, lane=ident))
+            self.spawn(fresh=True)
+        self.assertEqual([peer_core.session('claude:' + n)['name'] for n in ('one', 'two')], ['lane-2', 'lane-3'])
+        self.assertEqual(peer_core.read(peer_core.root() / 'names.json'), {'lane-2': 'claude:one', 'lane-3': 'claude:two'})
 
     def test_attach_brings_it_back(self):
         self.spawn()

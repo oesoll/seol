@@ -136,7 +136,9 @@ def emit(value, as_json):
             print('left down: %d with no sign their holder was killed (sm resume NAME brings one back)' % value['left'])
         return
     print(f"{value['action']} · {value['name']}@{value['host']} · {value['status']}"
-          + (f" · {value['peer']['state']}" if value.get('peer') else ' · not registered yet'))
+          + (f" · {value['peer']['state']}" if value.get('peer') else ' · not registered yet'
+             if not value.get('no_conversation') else ' · no conversation yet: peer reaches it after its first message '
+             '(type in its pane, or start it with one: sm spawn NAME --kind codex --fresh -- "prompt")'))
 
 
 def screen_facts(entry):

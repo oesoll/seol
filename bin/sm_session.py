@@ -423,15 +423,26 @@ def wait_registered(entry, timeout):
             return row
         if status(entry) == 'ended':
             raise ValueError(startup_failure(entry['name']))
+        if unopened(entry):
+            return None
         time.sleep(.2)
     return None
 
 
+def unopened(entry):
+    """A native Codex that is up with no conversation: it opens one with its first message (someone typing in its pane),
+    so there is nothing to wait for and nothing peer can reach before that."""
+    return codex_native(entry) and bool((codex_ready(entry) or {}).get('blank'))
+
+
 def result(entry, action, row=None):
-    return dict(action=action, name=entry['name'], host=entry['host'], kind=entry['kind'], cwd=entry['cwd'],
-                session=entry.get('session'), hold=entry['hold'], status=status(entry),
-                visible=entry.get('visible', False), pane=entry.get('pane'), parent=entry.get('parent'),
-                peer=row)
+    value = dict(action=action, name=entry['name'], host=entry['host'], kind=entry['kind'], cwd=entry['cwd'],
+                 session=entry.get('session'), hold=entry['hold'], status=status(entry),
+                 visible=entry.get('visible', False), pane=entry.get('pane'), parent=entry.get('parent'),
+                 peer=row)
+    if not row and unopened(entry):
+        value['no_conversation'] = True
+    return value
 
 
 def release_peer_name(name):
@@ -444,6 +455,13 @@ def release_peer_name(name):
             row = peer_core.session(owner)
             if row and peer_core.public(row)['state'] != 'gone':
                 raise ValueError(name + ' belongs to a live session; stop it first')
+            if row:
+                # The ended conversation steps aside to NAME-N, as when a name moves in peer (hand_over_sm_name). It used
+                # to keep the name, so every --fresh start added one more of that name to peer's list, and until the new
+                # one registered `peer say NAME` could only offer their ids (12/10 sm feedback).
+                row['name'] = peer_core.free_name(names, name, None)
+                names[row['name']] = owner
+                peer_core.write(peer_core.path('sessions', owner), row)
             del names[name]
             peer_core.write(names_file, names)
 
